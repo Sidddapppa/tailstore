@@ -1,0 +1,17 @@
+.{
+    .name = .decentralized_nas,
+    .version = "0.0.0",
+    .fingerprint = 0xf7b87db5306a3f15,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .libtailscale = .{
+            .url = "https://github.com/tailscale/libtailscale/archive/refs/heads/main.tar.gz",
+            .hash = "N-V-__8AAA9eBQB_D47bpBDwJmFSpsR5Nn2kkDgILv_1Ydbn",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}
