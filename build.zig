@@ -5,6 +5,11 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const libtailscale_dep = b.dependency("libtailscale", .{});
+    const leopard_dep = b.dependency("leopard", .{});
+    const mvzr_dep = b.dependency("mvzr", .{
+        .target = target,
+        .optimize = optimize,
+    });
 
     const go_build = b.addSystemCommand(&.{
         "go", "build", "-buildmode=c-shared", "-o",
@@ -20,6 +25,46 @@ pub fn build(b: *std.Build) void {
     });
     const tailscale_mod = translate_c.createModule();
 
+    const leopard_lib = b.addLibrary(.{
+        .name = "leopard",
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    leopard_lib.root_module.addIncludePath(leopard_dep.path("."));
+    leopard_lib.root_module.addCSourceFiles(.{
+        .root = leopard_dep.path("."),
+        .files = &.{
+            "leopard.cpp",
+            "leopard2.cpp",
+            "Leopard2Backend.cpp",
+            "Leopard2BackendScalar.cpp",
+            "Leopard2CpuFeatures.cpp",
+            "Leopard2Plan.cpp",
+            "LeopardCommon.cpp",
+            "LeopardFF8.cpp",
+            "LeopardFF16.cpp",
+        },
+        .flags = &.{"-std=c++11"},
+    });
+    leopard_lib.root_module.link_libcpp = true;
+
+    const leopard_translate_c = b.addTranslateC(.{
+        .root_source_file = leopard_dep.path("leopard.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const leopard_mod = leopard_translate_c.createModule();
+
+    const leopard2_translate_c = b.addTranslateC(.{
+        .root_source_file = leopard_dep.path("leopard2.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const leopard2_mod = leopard2_translate_c.createModule();
+
     const exe = b.addExecutable(.{
         .name = "decentralized_nas",
         .root_module = b.createModule(.{
@@ -28,9 +73,14 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "tailscale", .module = tailscale_mod },
+                .{ .name = "leopard", .module = leopard_mod },
+                .{ .name = "leopard2", .module = leopard2_mod },
+                .{ .name = "mvzr", .module = mvzr_dep.module("mvzr") },
             },
         }),
     });
+
+    exe.root_module.linkLibrary(leopard_lib);
 
     exe.root_module.addLibraryPath(libtailscale_so.dirname());
     exe.root_module.addRPath(libtailscale_so.dirname());

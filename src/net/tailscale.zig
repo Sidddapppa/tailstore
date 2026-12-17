@@ -1,0 +1,205 @@
+const std = @import("std");
+
+const ts = @import("tailscale");
+const mvzr = @import("mvzr");
+
+const AUTH_URL_REGEX = mvzr.compile("https://login\\.tailscale\\.com([/?#][^ \\t\\r\\n\"'<>]*)?").?;
+
+pub const TailscaleError = error{
+    SetConfigFailed,
+    GetIpFailed,
+    PipeFailed,
+    NotConnected,
+    StatusUnavailable,
+};
+
+pub const PeerStatus = struct {
+    ID: []const u8,
+    HostName: []const u8,
+    DNSName: []const u8,
+    TailscaleIPs: ?[]const []const u8 = &.{},
+    Online: bool = false,
+};
+
+pub const UserProfile = struct {
+    ID: i64,
+    LoginName: []const u8,
+    DisplayName: []const u8,
+};
+
+pub const Status = struct {
+    Version: []const u8,
+    TUN: bool,
+    BackendState: []const u8,
+    HaveNodeKey: ?bool = null,
+    AuthURL: []const u8,
+    TailscaleIPs: ?[]const []const u8 = &.{},
+    Self: ?PeerStatus = null,
+    ExitNodeStatus: ?std.json.Value = null,
+    ClientVersion: ?std.json.Value = null,
+    Peer: ?std.json.ArrayHashMap(PeerStatus) = .{},
+    User: ?std.json.ArrayHashMap(UserProfile) = .{},
+};
+
+pub const Config = struct {
+    hostname: [:0]const u8,
+    state_dir: ?[:0]const u8 = null,
+};
+
+pub const Node = struct {
+    sd: ts.tailscale,
+    fds: [2]?std.posix.fd_t = .{ null, null },
+
+    pub fn init(config: Config) TailscaleError!Node {
+        const sd = ts.tailscale_new();
+        errdefer _ = ts.tailscale_close(sd);
+
+        if (config.state_dir) |dir| {
+            if (ts.tailscale_set_dir(sd, dir.ptr) != 0) {
+                return TailscaleError.SetConfigFailed;
+            }
+        }
+
+        if (ts.tailscale_set_hostname(sd, config.hostname.ptr) != 0) {
+            return TailscaleError.SetConfigFailed;
+        }
+
+        if (ts.tailscale_set_ephemeral(sd, 1) != 0) {
+            return TailscaleError.SetConfigFailed;
+        }
+
+        var fds: [2]std.posix.fd_t = undefined;
+        if (std.posix.errno(std.posix.system.pipe(&fds)) != .SUCCESS) {
+            return TailscaleError.SetConfigFailed;
+        }
+        // Tailscale will log to a posix pipe for:
+        // 1) Parsing the login url for analysis to give to the front end
+        if (ts.tailscale_set_logfd(sd, fds[1]) != 0) {
+            return TailscaleError.SetConfigFailed;
+        }
+
+        return .{
+            .sd = sd,
+            .fds = .{ fds[0], fds[1] },
+        };
+    }
+
+    pub fn connect(self: *const Node, io: std.Io, alloc: std.mem.Allocator) !?[]const u8 {
+        if (ts.tailscale_start(self.sd) != 0) {
+            return TailscaleError.NotConnected;
+        }
+
+        const timeout = std.Io.Duration.fromSeconds(10);
+
+        const waiting_online_start = std.Io.Timestamp.now(io, .boot);
+        while (waiting_online_start.untilNow(io, .boot).nanoseconds <= timeout.nanoseconds) {
+            const pre_online_status = try self.get_status(alloc);
+            defer pre_online_status.deinit();
+
+            if (std.mem.eql(u8, pre_online_status.value.BackendState, "NeedsLogin")) {
+                const read_fd = self.fds[0] orelse return TailscaleError.PipeFailed;
+
+                var read_buf: [4096]u8 = undefined;
+                var line_buf: std.ArrayList(u8) = .empty;
+                defer line_buf.deinit(alloc);
+
+                const reading_url_start = std.Io.Timestamp.now(io, .boot);
+                while (reading_url_start.untilNow(io, .boot).nanoseconds <= timeout.nanoseconds) {
+                    const n = try std.posix.read(read_fd, &read_buf);
+
+                    // When read_buf has multiple '\n', process each as a sub-slice of till_new_line_chunks
+                    // |chunk_1 \n chunk_2 \n chunk_3|
+                    // till_new_line_chunk will start as the whole thing but indexOfScalar will splice that slice
+                    // into various other chunks
+                    var till_new_line_chunk: []const u8 = read_buf[0..n];
+                    std.debug.print("{s}\n", .{till_new_line_chunk});
+                    while (std.mem.indexOfScalar(u8, till_new_line_chunk, '\n')) |new_line_n| {
+                        try line_buf.appendSlice(alloc, till_new_line_chunk[0..new_line_n]);
+
+                        const m = AUTH_URL_REGEX.match(line_buf.items) orelse {
+                            line_buf.clearRetainingCapacity();
+                            till_new_line_chunk = till_new_line_chunk[(new_line_n + 1)..];
+                            continue;
+                        };
+                        std.debug.print("{s}\n", .{ m.slice });
+                        
+                        // TODO Need a callback here for client side apps to authenticate via the URL
+                        // return try alloc.dupe(u8, m.slice);
+
+                        const waiting_connect_start = std.Io.Timestamp.now(io, .boot);
+                        while (waiting_connect_start.untilNow(io, .boot).nanoseconds <= timeout.nanoseconds) {
+                            const pre_connect_status = try self.get_status(alloc);
+                            defer pre_connect_status.deinit();
+
+                            if (std.mem.eql(u8, pre_connect_status.value.BackendState, "Running")) {
+                                return null;
+                            }
+                        }
+
+                        return TailscaleError.NotConnected;
+                    }
+                }
+
+                // Took too long to find a url
+                return TailscaleError.NotConnected;
+
+            } else if (!std.mem.eql(u8, pre_online_status.value.BackendState, "NoState")) {
+                // TODO Handle other connection statuses
+                return null;
+            }
+
+            try io.sleep(.fromMilliseconds(250), .awake);
+        }
+
+        return TailscaleError.NotConnected;
+    }
+
+    // Fetches status of tailscale Node
+    // BEWARE: tailscale_status_json uses a hidden allocation to fetch the JSON content
+    pub fn get_status(self: *const Node, alloc: std.mem.Allocator) !std.json.Parsed(Status) {
+        var status_json_buf: [*c]u8 = null;
+        defer std.c.free(status_json_buf);
+
+        if (ts.tailscale_status_json(self.sd, &status_json_buf) != 0) {
+            return TailscaleError.StatusUnavailable;
+        }
+
+        const status_json_slice = std.mem.span(status_json_buf);
+        // std.debug.print("{s}\n", .{status_json_slice});
+        return try std.json.parseFromSlice(Status, alloc, status_json_slice, .{
+            .ignore_unknown_fields = true,
+            .allocate = .alloc_always,
+        });
+    }
+
+    /// Writes the node's assigned tailnet IP addresses (comma-separated) into `buf`
+    /// and returns the populated slice.
+    pub fn get_ip(self: Node, buf: []u8) TailscaleError![]const u8 {
+        const rc = ts.tailscale_getips(self.sd, buf.ptr, buf.len);
+        if (rc != 0) {
+            return TailscaleError.GetIpFailed;
+        }
+        return std.mem.sliceTo(buf, 0);
+    }
+
+    /// Shuts down the Tailscale node and releases its handle.
+    pub fn deinit(self: *Node) void {
+        _ = ts.tailscale_close(self.sd);
+        self.sd = -1;
+
+        for (&self.fds) |*maybe_fd| {
+            if (maybe_fd.*) |fd| {
+                std.Io.Threaded.closeFd(fd);
+                maybe_fd.* = null;
+            }
+        }
+    }
+};
+
+
+fn getErrMsg(sd: ts.tailscale, buf: []u8) []const u8 {
+    if (ts.tailscale_errmsg(sd, buf.ptr, buf.len) != 0) {
+        return "unknown tailscale error";
+    }
+    return std.mem.sliceTo(buf, 0);
+}
