@@ -663,6 +663,7 @@ test "invalid shard counts" {
 
     const no_parity_shard_counts = ShardCounts{ .data = 3, .parity = 0 };
     const no_data_shard_counts = ShardCounts{ .data = 0, .parity = 2 };
+    const single_data_shard_counts = ShardCounts{ .data = 1, .parity = 2 };
     try std.testing.expectEqual(
         ShardError.InvalidShardCount,
         shardBytesForTest(io, alloc, "hello world", no_parity_shard_counts)
@@ -670,6 +671,10 @@ test "invalid shard counts" {
     try std.testing.expectEqual(
         ShardError.InvalidShardCount,
         shardBytesForTest(io, alloc, "hello world", no_data_shard_counts)
+    );
+    try std.testing.expectEqual(
+        ShardError.InvalidShardCount,
+        shardBytesForTest(io, alloc, "hello world", single_data_shard_counts)
     );
 }
 
@@ -768,5 +773,475 @@ test "key uniqueness, corruption detection, and error handling" {
     try std.testing.expectError(
         ShardError.InvalidShardCount,
         shardBytesForTest(io, alloc, msg, .{ .data = 0, .parity = 2 }),
+    );
+}
+
+test "corrupted parity shard during recovery" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    const payload = "corrupted parity shard should trigger hash mismatch";
+    const shard_counts = ShardCounts{ .data = 5, .parity = 3 };
+
+    var sharded = try shardBytesForTest(io, alloc, payload, shard_counts);
+    defer sharded.deinit(alloc);
+
+    // Flip a byte in a parity shard that will be used to decode missing data.
+    sharded.parity_shards()[0][0] ^= 0xff;
+
+    var data_received: [5]?[]const u8 = undefined;
+    for (sharded.data_shards(), 0..) |s, i| data_received[i] = s;
+    data_received[0] = null;
+
+    var parity_received: [3]?[]const u8 = undefined;
+    for (sharded.parity_shards(), 0..) |s, i| parity_received[i] = s;
+
+    try std.testing.expectError(
+        ShardError.HashMismatch,
+        reconstruct(
+            alloc,
+            &data_received,
+            &parity_received,
+            @intCast(sharded.original_size),
+            sharded.shard_size,
+            shard_counts,
+            sharded.key,
+            sharded.hash,
+        ),
+    );
+}
+
+test "reconstruct with mixed data and parity shard loss" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    const payload = "Mixed data and parity loss recovery check across non-contiguous shards!";
+    const shard_counts = ShardCounts{ .data = 5, .parity = 3 };
+
+    var sharded = try shardBytesForTest(io, alloc, payload, shard_counts);
+    defer sharded.deinit(alloc);
+
+    // Drop 2 data shards and 1 parity shard (5 of 8 shards remaining).
+    var data_received: [5]?[]const u8 = undefined;
+    for (sharded.data_shards(), 0..) |s, i| data_received[i] = s;
+    data_received[1] = null;
+    data_received[4] = null;
+
+    var parity_received: [3]?[]const u8 = undefined;
+    for (sharded.parity_shards(), 0..) |s, i| parity_received[i] = s;
+    parity_received[1] = null;
+
+    const recovered = try reconstruct(
+        alloc,
+        &data_received,
+        &parity_received,
+        @intCast(sharded.original_size),
+        sharded.shard_size,
+        shard_counts,
+        sharded.key,
+        sharded.hash,
+    );
+    defer alloc.free(recovered);
+
+    try std.testing.expectEqualSlices(u8, payload, recovered);
+}
+
+test "reconstruct rejects wrong key or expected hash" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    const payload = "keyed hash verification check";
+    const shard_counts = ShardCounts{ .data = 4, .parity = 2 };
+
+    var sharded = try shardBytesForTest(io, alloc, payload, shard_counts);
+    defer sharded.deinit(alloc);
+
+    var data_received: [4]?[]const u8 = undefined;
+    for (sharded.data_shards(), 0..) |s, i| data_received[i] = s;
+
+    var parity_received: [2]?[]const u8 = undefined;
+    for (sharded.parity_shards(), 0..) |s, i| parity_received[i] = s;
+
+    var wrong_key = sharded.key;
+    wrong_key[0] ^= 0x01;
+    try std.testing.expectError(
+        ShardError.HashMismatch,
+        reconstruct(
+            alloc,
+            &data_received,
+            &parity_received,
+            @intCast(sharded.original_size),
+            sharded.shard_size,
+            shard_counts,
+            wrong_key,
+            sharded.hash,
+        ),
+    );
+
+    var wrong_hash = sharded.hash;
+    wrong_hash[0] ^= 0x01;
+    try std.testing.expectError(
+        ShardError.HashMismatch,
+        reconstruct(
+            alloc,
+            &data_received,
+            &parity_received,
+            @intCast(sharded.original_size),
+            sharded.shard_size,
+            shard_counts,
+            sharded.key,
+            wrong_hash,
+        ),
+    );
+}
+
+test "reconstruct input validation errors" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    const payload = "validation check payload";
+    const shard_counts = ShardCounts{ .data = 4, .parity = 2 };
+
+    var sharded = try shardBytesForTest(io, alloc, payload, shard_counts);
+    defer sharded.deinit(alloc);
+
+    var data_received: [4]?[]const u8 = undefined;
+    for (sharded.data_shards(), 0..) |s, i| data_received[i] = s;
+
+    var parity_received: [2]?[]const u8 = undefined;
+    for (sharded.parity_shards(), 0..) |s, i| parity_received[i] = s;
+
+    // Zero data shards -> InvalidShardCount.
+    try std.testing.expectError(
+        ShardError.InvalidShardCount,
+        reconstruct(
+            alloc,
+            &.{},
+            &parity_received,
+            @intCast(sharded.original_size),
+            sharded.shard_size,
+            .{ .data = 0, .parity = 2 },
+            sharded.key,
+            sharded.hash,
+        ),
+    );
+
+    // Mismatched data_shards slice length -> InvalidShardCount.
+    try std.testing.expectError(
+        ShardError.InvalidShardCount,
+        reconstruct(
+            alloc,
+            data_received[0..3],
+            &parity_received,
+            @intCast(sharded.original_size),
+            sharded.shard_size,
+            shard_counts,
+            sharded.key,
+            sharded.hash,
+        ),
+    );
+
+    // Mismatched parity_shards slice length -> InvalidShardCount.
+    try std.testing.expectError(
+        ShardError.InvalidShardCount,
+        reconstruct(
+            alloc,
+            &data_received,
+            parity_received[0..1],
+            @intCast(sharded.original_size),
+            sharded.shard_size,
+            shard_counts,
+            sharded.key,
+            sharded.hash,
+        ),
+    );
+
+    // Mismatched data shard byte length -> InvalidShardSize.
+    var bad_size_data = data_received;
+    bad_size_data[0] = sharded.data_shards()[0][0 .. sharded.shard_size - 1];
+    try std.testing.expectError(
+        ShardError.InvalidShardSize,
+        reconstruct(
+            alloc,
+            &bad_size_data,
+            &parity_received,
+            @intCast(sharded.original_size),
+            sharded.shard_size,
+            shard_counts,
+            sharded.key,
+            sharded.hash,
+        ),
+    );
+
+    // Mismatched parity shard byte length (during parity recovery) -> InvalidShardSize.
+    var missing_data = data_received;
+    missing_data[0] = null;
+    var bad_size_parity = parity_received;
+    bad_size_parity[0] = sharded.parity_shards()[0][0 .. sharded.shard_size - 1];
+    try std.testing.expectError(
+        ShardError.InvalidShardSize,
+        reconstruct(
+            alloc,
+            &missing_data,
+            &bad_size_parity,
+            @intCast(sharded.original_size),
+            sharded.shard_size,
+            shard_counts,
+            sharded.key,
+            sharded.hash,
+        ),
+    );
+
+    // Zero parity shards with a missing data shard -> InsufficientShards.
+    try std.testing.expectError(
+        ShardError.InsufficientShards,
+        reconstruct(
+            alloc,
+            &missing_data,
+            &.{},
+            @intCast(sharded.original_size),
+            sharded.shard_size,
+            .{ .data = 4, .parity = 0 },
+            sharded.key,
+            sharded.hash,
+        ),
+    );
+}
+
+test "minimum valid shard counts" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    const payload = "minimal 2+1 erasure coding payload";
+    const shard_counts = ShardCounts{ .data = 2, .parity = 1 };
+
+    var sharded = try shardBytesForTest(io, alloc, payload, shard_counts);
+    defer sharded.deinit(alloc);
+
+    const parity_received = [1]?[]const u8{sharded.parity_shards()[0]};
+
+    // Drop first data shard.
+    const drop_first = [2]?[]const u8{ null, sharded.data_shards()[1] };
+    const recovered_first = try reconstruct(
+        alloc,
+        &drop_first,
+        &parity_received,
+        @intCast(sharded.original_size),
+        sharded.shard_size,
+        shard_counts,
+        sharded.key,
+        sharded.hash,
+    );
+    defer alloc.free(recovered_first);
+    try std.testing.expectEqualSlices(u8, payload, recovered_first);
+
+    // Drop second data shard.
+    const drop_second = [2]?[]const u8{ sharded.data_shards()[0], null };
+    const recovered_second = try reconstruct(
+        alloc,
+        &drop_second,
+        &parity_received,
+        @intCast(sharded.original_size),
+        sharded.shard_size,
+        shard_counts,
+        sharded.key,
+        sharded.hash,
+    );
+    defer alloc.free(recovered_second);
+    try std.testing.expectEqualSlices(u8, payload, recovered_second);
+}
+
+test "exact shard-size alignment with zero padding" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    const payload = "0123456789abcdef"; // 16 bytes across 4 data shards -> 4 bytes/shard, 0 padding.
+    const shard_counts = ShardCounts{ .data = 4, .parity = 2 };
+
+    var sharded = try shardBytesForTest(io, alloc, payload, shard_counts);
+    defer sharded.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 4), sharded.shard_size);
+    try std.testing.expectEqual(@as(u64, payload.len), sharded.original_size);
+
+    var data_received: [4]?[]const u8 = undefined;
+    for (sharded.data_shards(), 0..) |s, i| data_received[i] = s;
+    data_received[0] = null;
+    data_received[3] = null;
+
+    var parity_received: [2]?[]const u8 = undefined;
+    for (sharded.parity_shards(), 0..) |s, i| parity_received[i] = s;
+
+    const recovered = try reconstruct(
+        alloc,
+        &data_received,
+        &parity_received,
+        @intCast(sharded.original_size),
+        sharded.shard_size,
+        shard_counts,
+        sharded.key,
+        sharded.hash,
+    );
+    defer alloc.free(recovered);
+
+    try std.testing.expectEqualSlices(u8, payload, recovered);
+}
+
+test "tiny payload smaller than data shard count" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    const shard_counts = ShardCounts{ .data = 5, .parity = 2 };
+
+    inline for (.{ "x", "hi" }) |payload| {
+        var sharded = try shardBytesForTest(io, alloc, payload, shard_counts);
+        defer sharded.deinit(alloc);
+
+        try std.testing.expectEqual(@as(usize, 1), sharded.shard_size);
+
+        // Drop the non-empty leading shards and recover from trailing zero-padded shards + parity.
+        var data_received: [5]?[]const u8 = undefined;
+        for (sharded.data_shards(), 0..) |s, i| data_received[i] = s;
+        for (0..payload.len) |i| data_received[i] = null;
+
+        var parity_received: [2]?[]const u8 = undefined;
+        for (sharded.parity_shards(), 0..) |s, i| parity_received[i] = s;
+
+        const recovered = try reconstruct(
+            alloc,
+            &data_received,
+            &parity_received,
+            @intCast(sharded.original_size),
+            sharded.shard_size,
+            shard_counts,
+            sharded.key,
+            sharded.hash,
+        );
+        defer alloc.free(recovered);
+
+        try std.testing.expectEqualSlices(u8, payload, recovered);
+    }
+}
+
+test "zero-padding invariant in data region" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    const payload = "1234567"; // 7 bytes across 5 data shards -> shard_size = 2, 3 trailing padding bytes.
+    const shard_counts = ShardCounts{ .data = 5, .parity = 2 };
+
+    var sharded = try shardBytesForTest(io, alloc, payload, shard_counts);
+    defer sharded.deinit(alloc);
+
+    const data_region_len = @as(usize, shard_counts.data) * sharded.shard_size;
+    try std.testing.expect(data_region_len > payload.len);
+    for (sharded.storage[payload.len..data_region_len]) |b| {
+        try std.testing.expectEqual(@as(u8, 0), b);
+    }
+}
+
+test "computeShardSize rounding, field rules, and overflow" {
+    try std.testing.expectError(
+        ShardError.InvalidShardCount,
+        computeShardSize(10, 0, leo2.LEO2_FIELD_GF8),
+    );
+
+    // Zero-length original payload across field modes.
+    try std.testing.expectEqual(@as(usize, 1), try computeShardSize(0, 4, leo2.LEO2_FIELD_GF8));
+    try std.testing.expectEqual(@as(usize, 2), try computeShardSize(0, 4, leo2.LEO2_FIELD_GF16));
+    try std.testing.expectEqual(@as(usize, 0), try computeShardSize(0, 4, null));
+
+    // GF16 minimum of 2 bytes and even-byte alignment.
+    try std.testing.expectEqual(@as(usize, 2), try computeShardSize(1, 4, leo2.LEO2_FIELD_GF16));
+    try std.testing.expectEqual(@as(usize, 4), try computeShardSize(500, 200, leo2.LEO2_FIELD_GF16));
+    try std.testing.expectEqual(@as(usize, 4), try computeShardSize(800, 200, leo2.LEO2_FIELD_GF16));
+
+    // Overflow near maxInt(usize) when aligning up for GF16.
+    try std.testing.expectError(
+        ShardError.InvalidShardSize,
+        computeShardSize(std.math.maxInt(usize), 1, leo2.LEO2_FIELD_GF16),
+    );
+}
+
+fn checkInitOom(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    file: std.Io.File,
+    shard_counts: ShardCounts,
+) !void {
+    var sharded = try ShardedFile.init(io, alloc, file, shard_counts);
+    defer sharded.deinit(alloc);
+}
+
+fn checkReconstructOom(
+    alloc: std.mem.Allocator,
+    data_shards: []const ?[]const u8,
+    parity_shards: []const ?[]const u8,
+    original_size: usize,
+    shard_size: usize,
+    shard_counts: ShardCounts,
+    key: [KEY_LENGTH]u8,
+    expected_hash: [HASH_LENGTH]u8,
+    expected_payload: []const u8,
+) !void {
+    const recovered = try reconstruct(
+        alloc,
+        data_shards,
+        parity_shards,
+        original_size,
+        shard_size,
+        shard_counts,
+        key,
+        expected_hash,
+    );
+    defer alloc.free(recovered);
+    try std.testing.expectEqualSlices(u8, expected_payload, recovered);
+}
+
+test "allocation failure resilience in ShardedFile.init and reconstruct" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    const payload = "OOM resilience test payload across multiple shards!";
+    const shard_counts = ShardCounts{ .data = 4, .parity = 2 };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        const f = try tmp.dir.createFile(io, "payload.bin", .{});
+        defer f.close(io);
+        try f.writePositionalAll(io, payload, 0);
+    }
+
+    const f = try tmp.dir.openFile(io, "payload.bin", .{});
+    defer f.close(io);
+
+    try std.testing.checkAllAllocationFailures(alloc, checkInitOom, .{ io, f, shard_counts });
+
+    var sharded = try ShardedFile.init(io, alloc, f, shard_counts);
+    defer sharded.deinit(alloc);
+
+    var data_received: [4]?[]const u8 = undefined;
+    for (sharded.data_shards(), 0..) |s, i| data_received[i] = s;
+    data_received[0] = null;
+    data_received[2] = null;
+
+    var parity_received: [2]?[]const u8 = undefined;
+    for (sharded.parity_shards(), 0..) |s, i| parity_received[i] = s;
+
+    try std.testing.checkAllAllocationFailures(
+        alloc,
+        checkReconstructOom,
+        .{
+            &data_received,
+            &parity_received,
+            @as(usize, @intCast(sharded.original_size)),
+            sharded.shard_size,
+            shard_counts,
+            sharded.key,
+            sharded.hash,
+            payload,
+        },
     );
 }
