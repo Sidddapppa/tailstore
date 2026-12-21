@@ -10,6 +10,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const sqlite_dep = b.dependency("sqlite", .{
+        .target = target,
+        .optimize = optimize,
+    });
 
     const go_build = b.addSystemCommand(&.{
         "go", "build", "-buildmode=c-shared", "-o",
@@ -51,13 +55,6 @@ pub fn build(b: *std.Build) void {
     });
     leopard_lib.root_module.link_libcpp = true;
 
-    const leopard_translate_c = b.addTranslateC(.{
-        .root_source_file = leopard_dep.path("leopard.h"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const leopard_mod = leopard_translate_c.createModule();
-
     const leopard2_translate_c = b.addTranslateC(.{
         .root_source_file = leopard_dep.path("leopard2.h"),
         .target = target,
@@ -73,9 +70,9 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "tailscale", .module = tailscale_mod },
-                .{ .name = "leopard", .module = leopard_mod },
                 .{ .name = "leopard2", .module = leopard2_mod },
                 .{ .name = "mvzr", .module = mvzr_dep.module("mvzr") },
+                .{ .name = "sqlite", .module = sqlite_dep.module("sqlite") },
             },
         }),
     });
@@ -98,4 +95,23 @@ pub fn build(b: *std.Build) void {
     run_cmd.step.dependOn(b.getInstallStep());
 
     run_cmd.addPassthruArgs();
+
+    const shard_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/db/shard.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "leopard2", .module = leopard2_mod },
+                .{ .name = "sqlite", .module = sqlite_dep.module("sqlite") },
+            },
+        }),
+    });
+    shard_tests.root_module.linkLibrary(leopard_lib);
+    shard_tests.root_module.link_libc = true;
+
+    const run_shard_tests = b.addRunArtifact(shard_tests);
+
+    const test_step = b.step("test", "Run unit tests");
+    test_step.dependOn(&run_shard_tests.step);
 }

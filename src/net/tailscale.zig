@@ -13,20 +13,7 @@ pub const TailscaleError = error{
     StatusUnavailable,
 };
 
-pub const PeerStatus = struct {
-    ID: []const u8,
-    HostName: []const u8,
-    DNSName: []const u8,
-    TailscaleIPs: ?[]const []const u8 = &.{},
-    Online: bool = false,
-};
-
-pub const UserProfile = struct {
-    ID: i64,
-    LoginName: []const u8,
-    DisplayName: []const u8,
-};
-
+// JSON-mapped struct from tailscale_status_json
 pub const Status = struct {
     Version: []const u8,
     TUN: bool,
@@ -34,20 +21,40 @@ pub const Status = struct {
     HaveNodeKey: ?bool = null,
     AuthURL: []const u8,
     TailscaleIPs: ?[]const []const u8 = &.{},
-    Self: ?PeerStatus = null,
+    Self: ?struct {
+        ID: []const u8,
+        HostName: []const u8,
+        DNSName: []const u8,
+        TailscaleIPs: ?[]const []const u8 = &.{},
+        Online: bool = false,
+    } = null,
     ExitNodeStatus: ?std.json.Value = null,
     ClientVersion: ?std.json.Value = null,
-    Peer: ?std.json.ArrayHashMap(PeerStatus) = .{},
-    User: ?std.json.ArrayHashMap(UserProfile) = .{},
+    Peer: ?std.json.ArrayHashMap(struct {
+        ID: []const u8,
+        HostName: []const u8,
+        DNSName: []const u8,
+        TailscaleIPs: ?[]const []const u8 = &.{},
+        Online: bool = false,
+    }) = .{},
+    User: ?std.json.ArrayHashMap(struct {
+        ID: i64,
+        LoginName: []const u8,
+        DisplayName: []const u8,
+    }) = .{},
 };
 
 pub const Config = struct {
+    // Name shown on Tailnet
     hostname: [:0]const u8,
+    // Stores Tailnet auth key
     state_dir: ?[:0]const u8 = null,
 };
 
 pub const Node = struct {
     sd: ts.tailscale,
+    // Read and write file descriptors to ingest Tailscale logs
+    // that show details like auth login urls, etc.
     fds: [2]?std.posix.fd_t = .{ null, null },
 
     pub fn init(config: Config) TailscaleError!Node {
@@ -72,8 +79,6 @@ pub const Node = struct {
         if (std.posix.errno(std.posix.system.pipe(&fds)) != .SUCCESS) {
             return TailscaleError.SetConfigFailed;
         }
-        // Tailscale will log to a posix pipe for:
-        // 1) Parsing the login url for analysis to give to the front end
         if (ts.tailscale_set_logfd(sd, fds[1]) != 0) {
             return TailscaleError.SetConfigFailed;
         }
@@ -89,6 +94,10 @@ pub const Node = struct {
             return TailscaleError.NotConnected;
         }
 
+        // Used for:
+        // 1) Waiting for initial connection
+        // 2) Waiting for URL to print
+        // 3) Waiting for authenticated connection
         const timeout = std.Io.Duration.fromSeconds(10);
 
         const waiting_online_start = std.Io.Timestamp.now(io, .boot);
@@ -156,6 +165,7 @@ pub const Node = struct {
 
     // Fetches status of tailscale Node
     // BEWARE: tailscale_status_json uses a hidden allocation to fetch the JSON content
+    // TODO Swap to using a callback function and free-ing the allocated JSON in the function
     pub fn get_status(self: *const Node, alloc: std.mem.Allocator) !std.json.Parsed(Status) {
         var status_json_buf: [*c]u8 = null;
         defer std.c.free(status_json_buf);
@@ -165,7 +175,6 @@ pub const Node = struct {
         }
 
         const status_json_slice = std.mem.span(status_json_buf);
-        // std.debug.print("{s}\n", .{status_json_slice});
         return try std.json.parseFromSlice(Status, alloc, status_json_slice, .{
             .ignore_unknown_fields = true,
             .allocate = .alloc_always,
@@ -182,7 +191,7 @@ pub const Node = struct {
         return std.mem.sliceTo(buf, 0);
     }
 
-    /// Shuts down the Tailscale node and releases its handle.
+    /// Shuts down the Tailscale node and closes file descriptors
     pub fn deinit(self: *Node) void {
         _ = ts.tailscale_close(self.sd);
         self.sd = -1;

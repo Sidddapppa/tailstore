@@ -16,6 +16,10 @@
             .url = "https://github.com/mnemnion/mvzr/archive/refs/tags/v0.3.13.tar.gz",
             .hash = "mvzr-0.3.13-ZSOky_N2AQB5r46kRiE1qakDy1N2u8PfnIR1ht2OkPsw",
         },
+        .sqlite = .{
+            .url = "https://github.com/vrischmann/zig-sqlite/archive/refs/heads/master.tar.gz",
+            .hash = "sqlite-3.48.0-F2R_azOoDgB4eu7BHE5c8WtBnKufFQnhD1xqD5TgTxg4",
+        },
     },
     .paths = .{
         "build.zig",
