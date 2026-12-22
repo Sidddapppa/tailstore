@@ -2,12 +2,7 @@ const std = @import("std");
 const sqlite = @import("sqlite");
 const shard = @import("shard.zig");
 
-pub const StoreError = error{
-    FileNotFound,
-    InvalidShardIndex,
-    InvalidShardSize,
-    InvalidMetadata,
-};
+const SHARDS_DIR = "shards";
 
 const FileLoc = enum {
     LOCAL,
@@ -38,6 +33,10 @@ pub const ShardStore = struct {
     // - Android: context.getFilesDir() or context.getDatabasePath(...)
     // - iOS:     Application Support/<app>/
     pub fn init(comptime db_path: []const u8) !ShardStore {
+        var app_dir = try std.Io.Dir.openDirAbsolute(io, db_path, .{});
+        try app_dir.createDir(io, SHARDS_DIR, .default_dir);
+        app_dir.close(io);
+
         var db = try sqlite.Db.init(.{
             .mode = .{ .File = db_path },
             .open_flags = .{
