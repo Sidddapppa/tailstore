@@ -64,16 +64,12 @@ const ScratchBuffer = struct {
 };
 
 pub const ShardedFile = struct {
-    // Randomly generated 32-byte key used for the keyed BLAKE3 hash.
+    file_path: []const u8,
     key: [KEY_LENGTH]u8,
-    // 32-byte keyed BLAKE3 hash of the original (unpadded) file contents.
     hash: [HASH_LENGTH]u8,
-    // Exact original byte length of the file prior to shard padding.
     original_size: u64,
-    // Number of data shards (X).
+    shard_size: u64,
     shard_counts: ShardCounts,
-    // Byte length of each shard (all data and parity shards share this size).
-    shard_size: usize,
     storage: []u8,
     shards: [][]u8,
 
@@ -83,7 +79,7 @@ pub const ShardedFile = struct {
     pub fn init(
         io: std.Io,
         alloc: std.mem.Allocator,
-        file: std.Io.File,
+        file_path: []const u8,
         shard_counts: ShardCounts,
     ) !ShardedFile {
         if (shard_counts.data <= 1) return ShardError.InvalidShardCount;
@@ -92,14 +88,17 @@ pub const ShardedFile = struct {
         var codec_ctx: CodecSession = try CodecSession.init(shard_counts);
         defer codec_ctx.deinit();
 
+        const file = try std.Io.Dir.openFileAbsolute(io, file_path, .{});
+        defer file.close(io);
+
         const file_size: usize = std.math.cast(usize, try file.length(io)) orelse return ShardError.InvalidShardSize;
         const field = leo2.leo2_codec_field(codec_ctx.codec);
-        const shard_size = try computeShardSize(file_size, shard_counts.data, field);
+        const shard_size = try compute_shard_size(file_size, shard_counts.data, field);
 
         var key: [KEY_LENGTH]u8 = undefined;
         try io.randomSecure(&key);
 
-        const layout = try allocateShardLayout(alloc, shard_counts, shard_size);
+        const layout = try allocate_shard_layout(alloc, shard_counts, shard_size);
         errdefer {
             alloc.free(layout.storage);
             alloc.free(layout.shards);
@@ -119,11 +118,12 @@ pub const ShardedFile = struct {
         const data_region_len = @as(usize, shard_counts.data) * shard_size;
         @memset(layout.storage[file_size..data_region_len], 0);
 
-        const hash: [HASH_LENGTH]u8 = hashBytes(layout.storage[0..file_size], key);
+        const hash: [HASH_LENGTH]u8 = hash_bytes(layout.storage[0..file_size], key);
 
-        try encodeParity(alloc, codec_ctx.codec, shard_counts, shard_size, layout.shards);
+        try encode_parity(alloc, codec_ctx.codec, shard_counts, shard_size, layout.shards);
 
         return .{
+            .file_path = file_path,
             .key = key,
             .hash = hash,
             .original_size = file_size,
@@ -178,7 +178,7 @@ pub fn reconstruct(
 
     // Compare true count data shards present to expected count
     if (true_data_count == shard_counts.data) {
-        assembleOutput(output, data_shards, null, shard_size);
+        assemble_output(output, data_shards, null, shard_size);
     } else {
         if (shard_counts.parity == 0) return ShardError.InsufficientShards;
 
@@ -245,12 +245,12 @@ pub fn reconstruct(
             parity_present.ptr,
             &plan,
         );
-        if (plan_rc != leo2.LEO2_SUCCESS) return mapDecodeResult(plan_rc);
+        if (plan_rc != leo2.LEO2_SUCCESS) return map_decode_result(plan_rc);
         defer leo2.leo2_decode_plan_destroy(plan);
 
         var scratch_bytes: usize = 0;
         const scratch_rc = leo2.leo2_decode_plan_scratch_size(plan, shard_size, &scratch_bytes);
-        if (scratch_rc != leo2.LEO2_SUCCESS) return mapDecodeResult(scratch_rc);
+        if (scratch_rc != leo2.LEO2_SUCCESS) return map_decode_result(scratch_rc);
 
         const scratch = try ScratchBuffer.alloc(alloc, scratch_bytes);
         defer scratch.free(alloc);
@@ -264,12 +264,12 @@ pub fn reconstruct(
             scratch.ptr(),
             scratch.bytes.len,
         );
-        if (exec_rc != leo2.LEO2_SUCCESS) return mapDecodeResult(exec_rc);
+        if (exec_rc != leo2.LEO2_SUCCESS) return map_decode_result(exec_rc);
 
-        assembleOutput(output, data_shards, restored_storage, shard_size);
+        assemble_output(output, data_shards, restored_storage, shard_size);
     }
 
-    if (!verifyHash(output, key, expected_hash)) {
+    if (!verify_hash(output, key, expected_hash)) {
         return ShardError.HashMismatch;
     }
 
@@ -278,19 +278,19 @@ pub fn reconstruct(
 
 
 // Computes the 32-byte keyed BLAKE3 hash of `data` using `key`.
-fn hashBytes(data: []const u8, key: [KEY_LENGTH]u8) [HASH_LENGTH]u8 {
+fn hash_bytes(data: []const u8, key: [KEY_LENGTH]u8) [HASH_LENGTH]u8 {
     var out: [HASH_LENGTH]u8 = undefined;
     std.crypto.hash.Blake3.hash(data, &out, .{ .key = key });
     return out;
 }
 
 // Constant-time check that `data` hashes to `expected_hash` under `key`.
-fn verifyHash(
+fn verify_hash(
     data: []const u8,
     key: [KEY_LENGTH]u8,
     expected_hash: [HASH_LENGTH]u8,
 ) bool {
-    const computed = hashBytes(data, key);
+    const computed = hash_bytes(data, key);
     return std.crypto.timing_safe.eql([HASH_LENGTH]u8, computed, expected_hash);
 }
 
@@ -352,7 +352,7 @@ const CodecSession = struct {
 };
 
 
-fn allocateShardLayout(
+fn allocate_shard_layout(
     alloc: std.mem.Allocator,
     shard_counts: ShardCounts,
     shard_size: usize,
@@ -377,7 +377,7 @@ fn allocateShardLayout(
     };
 }
 
-fn computeShardSize(
+fn compute_shard_size(
     original_size: u64,
     data_shards: u32,
     field: ?leo2.leo2_field,
@@ -397,7 +397,7 @@ fn computeShardSize(
     return std.math.cast(usize, adjusted) orelse return ShardError.InvalidShardSize;
 }
 
-fn encodeParity(
+fn encode_parity(
     alloc: std.mem.Allocator,
     codec: *const leo2.leo2_codec,
     shard_counts: ShardCounts,
@@ -438,7 +438,7 @@ fn encodeParity(
     }
 }
 
-fn assembleOutput(
+fn assemble_output(
     output: []u8,
     original_shards: []const ?[]const u8,
     restored_storage: ?[]const u8,
@@ -470,7 +470,7 @@ fn assembleOutput(
     }
 }
 
-fn mapDecodeResult(rc: leo2.leo2_result) (ShardError || std.mem.Allocator.Error) {
+fn map_decode_result(rc: leo2.leo2_result) (ShardError || std.mem.Allocator.Error) {
     return switch (rc) {
         leo2.LEO2_NEED_MORE_DATA => ShardError.InsufficientShards,
         leo2.LEO2_INVALID_COUNTS => ShardError.InvalidShardCount,
@@ -483,7 +483,7 @@ fn mapDecodeResult(rc: leo2.leo2_result) (ShardError || std.mem.Allocator.Error)
 // Tests
 // ============================================================================
 
-fn shardBytesForTest(
+fn shard_bytes_for_test(
     io: std.Io,
     alloc: std.mem.Allocator,
     bytes: []const u8,
@@ -512,14 +512,14 @@ test "shard file, verify keyed hash, and recover from dropped data and parity sh
     const payload = "Decentralized NAS payload that is intentionally not aligned to shard boundaries! 0123456789";
     const shard_counts = ShardCounts{ .data = 5, .parity = 3 };
 
-    var sharded = try shardBytesForTest(io, alloc, payload, shard_counts);
+    var sharded = try shard_bytes_for_test(io, alloc, payload, shard_counts);
     defer sharded.deinit(alloc);
 
     try std.testing.expectEqual(@as(u64, payload.len), sharded.original_size);
     try std.testing.expectEqual(@as(usize, 8), sharded.shards.len);
     try std.testing.expectEqual(@as(usize, 5), sharded.data_shards().len);
     try std.testing.expectEqual(@as(usize, 3), sharded.parity_shards().len);
-    try std.testing.expect(verifyHash(payload, sharded.key, sharded.hash));
+    try std.testing.expect(verify_hash(payload, sharded.key, sharded.hash));
 
     // Drop 3 data shards (maximum recoverable with 3 parity shards).
     var data_received: [5]?[]const u8 = undefined;
@@ -551,7 +551,7 @@ test "Reconstruct file without parity" {
     const alloc = std.testing.allocator;
 
     const shard_counts = ShardCounts{ .data = 5, .parity = 2 };
-    var sharded_file = try shardBytesForTest(io, alloc, "hello world", shard_counts);
+    var sharded_file = try shard_bytes_for_test(io, alloc, "hello world", shard_counts);
     defer sharded_file.deinit(alloc);
 
     var data_received: [5] ?[]const u8 = @splat(null);
@@ -586,11 +586,11 @@ test "low-rate encoding (parity_shards > data_shards)" {
     for (&payload, 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
 
     const shard_counts = ShardCounts{ .data = 3, .parity = 6 };
-    var sharded = try shardBytesForTest(io, alloc, &payload, shard_counts);
+    var sharded = try shard_bytes_for_test(io, alloc, &payload, shard_counts);
     defer sharded.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 9), sharded.shards.len);
-    try std.testing.expect(verifyHash(&payload, sharded.key, sharded.hash));
+    try std.testing.expect(verify_hash(&payload, sharded.key, sharded.hash));
 
     // Lose all 3 original data shards and 3 parity shards; keep only 3 parity shards.
     const data_received: [3]?[]const u8 = @splat(null);
@@ -625,7 +625,7 @@ test "GF16 large shard count with odd raw shard size" {
     for (&payload, 0..) |*b, i| b.* = @truncate(i *% 13 +% 3);
 
     const shard_counts = ShardCounts{ .data = 200, .parity = 100 };
-    var sharded = try shardBytesForTest(io, alloc, &payload, shard_counts);
+    var sharded = try shard_bytes_for_test(io, alloc, &payload, shard_counts);
     defer sharded.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 4), sharded.shard_size);
@@ -666,15 +666,15 @@ test "invalid shard counts" {
     const single_data_shard_counts = ShardCounts{ .data = 1, .parity = 2 };
     try std.testing.expectEqual(
         ShardError.InvalidShardCount,
-        shardBytesForTest(io, alloc, "hello world", no_parity_shard_counts)
+        shard_bytes_for_test(io, alloc, "hello world", no_parity_shard_counts)
     );
     try std.testing.expectEqual(
         ShardError.InvalidShardCount,
-        shardBytesForTest(io, alloc, "hello world", no_data_shard_counts)
+        shard_bytes_for_test(io, alloc, "hello world", no_data_shard_counts)
     );
     try std.testing.expectEqual(
         ShardError.InvalidShardCount,
-        shardBytesForTest(io, alloc, "hello world", single_data_shard_counts)
+        shard_bytes_for_test(io, alloc, "hello world", single_data_shard_counts)
     );
 }
 
@@ -683,11 +683,11 @@ test "empty file and zero parity shards" {
     const alloc = std.testing.allocator;
 
     const shard_counts_sf = ShardCounts{ .data = 4, .parity = 2 };
-    var empty_sf = try shardBytesForTest(io, alloc, "", shard_counts_sf);
+    var empty_sf = try shard_bytes_for_test(io, alloc, "", shard_counts_sf);
     defer empty_sf.deinit(alloc);
 
     try std.testing.expectEqual(@as(u64, 0), empty_sf.original_size);
-    try std.testing.expect(verifyHash("", empty_sf.key, empty_sf.hash));
+    try std.testing.expect(verify_hash("", empty_sf.key, empty_sf.hash));
 
     var data_received: [4]?[]const u8 = undefined;
     for (empty_sf.data_shards(), 0..) |s, i| data_received[i] = s;
@@ -718,9 +718,9 @@ test "key uniqueness, corruption detection, and error handling" {
     const msg = "integrity checked payload";
     const shard_counts = ShardCounts{ .data = 4, .parity = 2 };
 
-    var a = try shardBytesForTest(io, alloc, msg, shard_counts);
+    var a = try shard_bytes_for_test(io, alloc, msg, shard_counts);
     defer a.deinit(alloc);
-    var b = try shardBytesForTest(io, alloc, msg, shard_counts);
+    var b = try shard_bytes_for_test(io, alloc, msg, shard_counts);
     defer b.deinit(alloc);
 
     // Distinct 32-byte keys should produce distinct keyed hashes for identical input.
@@ -772,7 +772,7 @@ test "key uniqueness, corruption detection, and error handling" {
     // Zero data shards -> InvalidShardCount.
     try std.testing.expectError(
         ShardError.InvalidShardCount,
-        shardBytesForTest(io, alloc, msg, .{ .data = 0, .parity = 2 }),
+        shard_bytes_for_test(io, alloc, msg, .{ .data = 0, .parity = 2 }),
     );
 }
 
@@ -783,7 +783,7 @@ test "corrupted parity shard during recovery" {
     const payload = "corrupted parity shard should trigger hash mismatch";
     const shard_counts = ShardCounts{ .data = 5, .parity = 3 };
 
-    var sharded = try shardBytesForTest(io, alloc, payload, shard_counts);
+    var sharded = try shard_bytes_for_test(io, alloc, payload, shard_counts);
     defer sharded.deinit(alloc);
 
     // Flip a byte in a parity shard that will be used to decode missing data.
@@ -818,7 +818,7 @@ test "reconstruct with mixed data and parity shard loss" {
     const payload = "Mixed data and parity loss recovery check across non-contiguous shards!";
     const shard_counts = ShardCounts{ .data = 5, .parity = 3 };
 
-    var sharded = try shardBytesForTest(io, alloc, payload, shard_counts);
+    var sharded = try shard_bytes_for_test(io, alloc, payload, shard_counts);
     defer sharded.deinit(alloc);
 
     // Drop 2 data shards and 1 parity shard (5 of 8 shards remaining).
@@ -853,7 +853,7 @@ test "reconstruct rejects wrong key or expected hash" {
     const payload = "keyed hash verification check";
     const shard_counts = ShardCounts{ .data = 4, .parity = 2 };
 
-    var sharded = try shardBytesForTest(io, alloc, payload, shard_counts);
+    var sharded = try shard_bytes_for_test(io, alloc, payload, shard_counts);
     defer sharded.deinit(alloc);
 
     var data_received: [4]?[]const u8 = undefined;
@@ -902,7 +902,7 @@ test "reconstruct input validation errors" {
     const payload = "validation check payload";
     const shard_counts = ShardCounts{ .data = 4, .parity = 2 };
 
-    var sharded = try shardBytesForTest(io, alloc, payload, shard_counts);
+    var sharded = try shard_bytes_for_test(io, alloc, payload, shard_counts);
     defer sharded.deinit(alloc);
 
     var data_received: [4]?[]const u8 = undefined;
@@ -1015,7 +1015,7 @@ test "minimum valid shard counts" {
     const payload = "minimal 2+1 erasure coding payload";
     const shard_counts = ShardCounts{ .data = 2, .parity = 1 };
 
-    var sharded = try shardBytesForTest(io, alloc, payload, shard_counts);
+    var sharded = try shard_bytes_for_test(io, alloc, payload, shard_counts);
     defer sharded.deinit(alloc);
 
     const parity_received = [1]?[]const u8{sharded.parity_shards()[0]};
@@ -1058,7 +1058,7 @@ test "exact shard-size alignment with zero padding" {
     const payload = "0123456789abcdef"; // 16 bytes across 4 data shards -> 4 bytes/shard, 0 padding.
     const shard_counts = ShardCounts{ .data = 4, .parity = 2 };
 
-    var sharded = try shardBytesForTest(io, alloc, payload, shard_counts);
+    var sharded = try shard_bytes_for_test(io, alloc, payload, shard_counts);
     defer sharded.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 4), sharded.shard_size);
@@ -1094,7 +1094,7 @@ test "tiny payload smaller than data shard count" {
     const shard_counts = ShardCounts{ .data = 5, .parity = 2 };
 
     inline for (.{ "x", "hi" }) |payload| {
-        var sharded = try shardBytesForTest(io, alloc, payload, shard_counts);
+        var sharded = try shard_bytes_for_test(io, alloc, payload, shard_counts);
         defer sharded.deinit(alloc);
 
         try std.testing.expectEqual(@as(usize, 1), sharded.shard_size);
@@ -1130,7 +1130,7 @@ test "zero-padding invariant in data region" {
     const payload = "1234567"; // 7 bytes across 5 data shards -> shard_size = 2, 3 trailing padding bytes.
     const shard_counts = ShardCounts{ .data = 5, .parity = 2 };
 
-    var sharded = try shardBytesForTest(io, alloc, payload, shard_counts);
+    var sharded = try shard_bytes_for_test(io, alloc, payload, shard_counts);
     defer sharded.deinit(alloc);
 
     const data_region_len = @as(usize, shard_counts.data) * sharded.shard_size;
@@ -1140,30 +1140,30 @@ test "zero-padding invariant in data region" {
     }
 }
 
-test "computeShardSize rounding, field rules, and overflow" {
+test "compute_shard_size rounding, field rules, and overflow" {
     try std.testing.expectError(
         ShardError.InvalidShardCount,
-        computeShardSize(10, 0, leo2.LEO2_FIELD_GF8),
+        compute_shard_size(10, 0, leo2.LEO2_FIELD_GF8),
     );
 
     // Zero-length original payload across field modes.
-    try std.testing.expectEqual(@as(usize, 1), try computeShardSize(0, 4, leo2.LEO2_FIELD_GF8));
-    try std.testing.expectEqual(@as(usize, 2), try computeShardSize(0, 4, leo2.LEO2_FIELD_GF16));
-    try std.testing.expectEqual(@as(usize, 0), try computeShardSize(0, 4, null));
+    try std.testing.expectEqual(@as(usize, 1), try compute_shard_size(0, 4, leo2.LEO2_FIELD_GF8));
+    try std.testing.expectEqual(@as(usize, 2), try compute_shard_size(0, 4, leo2.LEO2_FIELD_GF16));
+    try std.testing.expectEqual(@as(usize, 0), try compute_shard_size(0, 4, null));
 
     // GF16 minimum of 2 bytes and even-byte alignment.
-    try std.testing.expectEqual(@as(usize, 2), try computeShardSize(1, 4, leo2.LEO2_FIELD_GF16));
-    try std.testing.expectEqual(@as(usize, 4), try computeShardSize(500, 200, leo2.LEO2_FIELD_GF16));
-    try std.testing.expectEqual(@as(usize, 4), try computeShardSize(800, 200, leo2.LEO2_FIELD_GF16));
+    try std.testing.expectEqual(@as(usize, 2), try compute_shard_size(1, 4, leo2.LEO2_FIELD_GF16));
+    try std.testing.expectEqual(@as(usize, 4), try compute_shard_size(500, 200, leo2.LEO2_FIELD_GF16));
+    try std.testing.expectEqual(@as(usize, 4), try compute_shard_size(800, 200, leo2.LEO2_FIELD_GF16));
 
     // Overflow near maxInt(usize) when aligning up for GF16.
     try std.testing.expectError(
         ShardError.InvalidShardSize,
-        computeShardSize(std.math.maxInt(usize), 1, leo2.LEO2_FIELD_GF16),
+        compute_shard_size(std.math.maxInt(usize), 1, leo2.LEO2_FIELD_GF16),
     );
 }
 
-fn checkInitOom(
+fn check_init_oom(
     alloc: std.mem.Allocator,
     io: std.Io,
     file: std.Io.File,
@@ -1173,7 +1173,7 @@ fn checkInitOom(
     defer sharded.deinit(alloc);
 }
 
-fn checkReconstructOom(
+fn check_reconstruct_oom(
     alloc: std.mem.Allocator,
     data_shards: []const ?[]const u8,
     parity_shards: []const ?[]const u8,
@@ -1217,7 +1217,7 @@ test "allocation failure resilience in ShardedFile.init and reconstruct" {
     const f = try tmp.dir.openFile(io, "payload.bin", .{});
     defer f.close(io);
 
-    try std.testing.checkAllAllocationFailures(alloc, checkInitOom, .{ io, f, shard_counts });
+    try std.testing.checkAllAllocationFailures(alloc, check_init_oom, .{ io, f, shard_counts });
 
     var sharded = try ShardedFile.init(io, alloc, f, shard_counts);
     defer sharded.deinit(alloc);
@@ -1232,7 +1232,7 @@ test "allocation failure resilience in ShardedFile.init and reconstruct" {
 
     try std.testing.checkAllAllocationFailures(
         alloc,
-        checkReconstructOom,
+        check_reconstruct_oom,
         .{
             &data_received,
             &parity_received,

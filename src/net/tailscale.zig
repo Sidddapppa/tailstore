@@ -206,7 +206,7 @@ pub const Node = struct {
 };
 
 
-fn getErrMsg(sd: ts.tailscale, buf: []u8) []const u8 {
+fn get_err_msg(sd: ts.tailscale, buf: []u8) []const u8 {
     if (ts.tailscale_errmsg(sd, buf.ptr, buf.len) != 0) {
         return "unknown tailscale error";
     }
