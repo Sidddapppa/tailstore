@@ -98,7 +98,7 @@ pub fn build(b: *std.Build) void {
 
     const shard_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/db/shard.zig"),
+            .root_source_file = b.path("src/data/shard.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{
@@ -115,7 +115,7 @@ pub fn build(b: *std.Build) void {
 
     const store_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/db/store.zig"),
+            .root_source_file = b.path("src/data/store.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{
