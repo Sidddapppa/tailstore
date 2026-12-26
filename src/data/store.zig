@@ -38,11 +38,21 @@ const GET_FILE_METADATA_SQL =
     \\WHERE hash = ?;
 ;
 
-const GET_SHARDS_SQL =
-    \\SELECT
-    \\    idx, uri, remote_queue
-    \\FROM shards
-    \\WHERE file_hash = ? and owned = ?
+const GET_OWNED_SHARDS_SQL =
+    \\SELECT idx, uri, remote_queue
+    \\FROM local_shards
+    \\WHERE file_hash = ? AND owned = 1
+    \\UNION ALL
+    \\SELECT idx, uri, 0 AS remote_queue
+    \\FROM remote_shards
+    \\WHERE file_hash = ?
+    \\ORDER BY idx ASC;
+;
+
+const GET_UNOWNED_SHARDS_SQL =
+    \\SELECT idx, uri, remote_queue
+    \\FROM local_shards
+    \\WHERE file_hash = ? AND owned = 0
     \\ORDER BY idx ASC;
 ;
 
@@ -94,8 +104,13 @@ pub const ShardStore = struct {
 
         try db.exec("PRAGMA foreign_keys = ON;", .{}, .{});
         try db.exec("PRAGMA synchronous = NORMAL;", .{}, .{});
+        // busy_timeout and journal_mode return a result row so use prepare + one.
+        {
+            var busy_stmt = try db.prepare("PRAGMA busy_timeout = 5000;");
+            defer busy_stmt.deinit();
+            _ = try busy_stmt.one(void, .{}, .{});
+        }
 
-        // journal_mode returns a result so can't just use db.exec for it
         var wal_stmt = try db.prepare("PRAGMA journal_mode = WAL;");
         defer wal_stmt.deinit();
         _ = try wal_stmt.one(void, .{}, .{});
@@ -114,12 +129,23 @@ pub const ShardStore = struct {
         , .{}, .{});
 
         try db.exec(
-            \\CREATE TABLE IF NOT EXISTS shards (
+            \\CREATE TABLE IF NOT EXISTS local_shards (
             \\    file_hash BLOB NOT NULL,
             \\    idx INTEGER NOT NULL,
             \\    uri TEXT NOT NULL,
             \\    owned INTEGER NOT NULL CHECK (owned IN (0, 1)),
             \\    remote_queue INTEGER NOT NULL CHECK (remote_queue IN (0, 1)),
+            \\    shard_size INTEGER NOT NULL,
+            \\    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+            \\    PRIMARY KEY (file_hash, idx)
+            \\);
+        , .{}, .{});
+
+        try db.exec(
+            \\CREATE TABLE IF NOT EXISTS remote_shards (
+            \\    file_hash BLOB NOT NULL,
+            \\    idx INTEGER NOT NULL,
+            \\    uri TEXT NOT NULL,
             \\    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
             \\    PRIMARY KEY (file_hash, idx)
             \\);
@@ -184,32 +210,34 @@ pub const ShardStore = struct {
         committed = true;
     }
 
-    pub fn store_shard(
+    pub fn store_local_shard(
         self: *ShardStore,
         file_hash: [shard.HASH_LENGTH]u8,
         shard_idx: u32,
         uri: []const u8,
         owned: bool,
         remote_queue: bool,
+        shard_size: u64,
     ) !void {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
 
         var committed = false;
-        try self.db.exec("SAVEPOINT store_shard_sp;", .{}, .{});
+        try self.db.exec("SAVEPOINT store_local_shard_sp;", .{}, .{});
         errdefer if (!committed) {
-            self.db.exec("ROLLBACK TO SAVEPOINT store_shard_sp;", .{}, .{}) catch {};
-            self.db.exec("RELEASE SAVEPOINT store_shard_sp;", .{}, .{}) catch {};
+            self.db.exec("ROLLBACK TO SAVEPOINT store_local_shard_sp;", .{}, .{}) catch {};
+            self.db.exec("RELEASE SAVEPOINT store_local_shard_sp;", .{}, .{}) catch {};
         };
 
-        // TODO Don't update set on conflict to avoid losing existing shard data
         var stmt = try self.db.prepare(
-            \\INSERT INTO shards (
-            \\    file_hash, idx, uri, owned, remote_queue
-            \\) VALUES (?, ?, ?, ?, ?)
+            \\INSERT INTO local_shards (
+            \\    file_hash, idx, uri, owned, remote_queue, shard_size
+            \\) VALUES (?, ?, ?, ?, ?, ?)
             \\ON CONFLICT(file_hash, idx) DO UPDATE SET
             \\    uri = excluded.uri,
-            \\    remote_queue = excluded.remote_queue;
+            \\    owned = excluded.owned,
+            \\    remote_queue = excluded.remote_queue,
+            \\    shard_size = excluded.shard_size;
         );
         defer stmt.deinit();
         errdefer _ = sqlite.c.sqlite3_reset(stmt.dynamic_stmt.stmt);
@@ -222,10 +250,65 @@ pub const ShardStore = struct {
                 uri,
                 @intFromBool(owned),
                 @intFromBool(remote_queue),
+                shard_size,
             },
         );
 
-        try self.db.exec("RELEASE SAVEPOINT store_shard_sp;", .{}, .{});
+        if (owned) {
+            try self.db.exec(
+                "DELETE FROM remote_shards WHERE file_hash = ? AND idx = ?;",
+                .{},
+                .{ sqlite.Blob{ .data = &file_hash }, shard_idx },
+            );
+        }
+
+        try self.db.exec("RELEASE SAVEPOINT store_local_shard_sp;", .{}, .{});
+        committed = true;
+    }
+
+    pub fn store_remote_shard(
+        self: *ShardStore,
+        file_hash: [shard.HASH_LENGTH]u8,
+        shard_idx: u32,
+        uri: []const u8,
+    ) !void {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+
+        var committed = false;
+        try self.db.exec("SAVEPOINT store_remote_shard_sp;", .{}, .{});
+        errdefer if (!committed) {
+            self.db.exec("ROLLBACK TO SAVEPOINT store_remote_shard_sp;", .{}, .{}) catch {};
+            self.db.exec("RELEASE SAVEPOINT store_remote_shard_sp;", .{}, .{}) catch {};
+        };
+
+        var stmt = try self.db.prepare(
+            \\INSERT INTO remote_shards (
+            \\    file_hash, idx, uri
+            \\) VALUES (?, ?, ?)
+            \\ON CONFLICT(file_hash, idx) DO UPDATE SET
+            \\    uri = excluded.uri;
+        );
+        defer stmt.deinit();
+        errdefer _ = sqlite.c.sqlite3_reset(stmt.dynamic_stmt.stmt);
+
+        try stmt.exec(
+            .{},
+            .{
+                sqlite.Blob{ .data = &file_hash },
+                shard_idx,
+                uri,
+            },
+        );
+
+        // Promote out of local_shards if this shard was previously queued locally.
+        try self.db.exec(
+            "DELETE FROM local_shards WHERE file_hash = ? AND idx = ?;",
+            .{},
+            .{ sqlite.Blob{ .data = &file_hash }, shard_idx },
+        );
+
+        try self.db.exec("RELEASE SAVEPOINT store_remote_shard_sp;", .{}, .{});
         committed = true;
     }
 
@@ -241,6 +324,7 @@ pub const ShardStore = struct {
         defer self.mutex.unlock(self.io);
 
         var metadata: ?shard.FileMetadata = null;
+        var shards: std.ArrayList(shard.ShardInfo) = .empty;
         if (owned) {
             // Part 1: Fetch file metadata.
             var file_stmt = try self.db.prepare(GET_FILE_METADATA_SQL);
@@ -263,36 +347,92 @@ pub const ShardStore = struct {
                     .parity = file_row.parity_count,
                 },
             };
-        }
 
-        // Part 2: Fetch all shard entries for the file.
-        var shards_stmt = try self.db.prepare(GET_SHARDS_SQL);
-        defer shards_stmt.deinit();
+            // Part 2: Fetch owned local + remote shard entries.
+            var shards_stmt = try self.db.prepare(GET_OWNED_SHARDS_SQL);
+            defer shards_stmt.deinit();
 
-        var shards: std.ArrayList(shard.ShardInfo) = .empty;
+            var iter = try shards_stmt.iteratorAlloc(
+                ShardRow,
+                alloc,
+                .{
+                    sqlite.Blob{ .data = &hash },
+                    sqlite.Blob{ .data = &hash },
+                },
+            );
+            while (try iter.nextAlloc(alloc, .{})) |row| {
+                try shards.append(alloc, .{
+                    .file_hash = hash,
+                    .data = &.{},
+                    .idx = row.idx,
+                    .uri = row.uri,
+                    .remote_queue = row.remote_queue != 0,
+                });
+            }
+        } else {
+            // Fetch unowned local shard entries stored on behalf of peers.
+            var shards_stmt = try self.db.prepare(GET_UNOWNED_SHARDS_SQL);
+            defer shards_stmt.deinit();
 
-        var iter = try shards_stmt.iteratorAlloc(
-            ShardRow,
-            alloc,
-            .{
-                sqlite.Blob{ .data = &hash },
-                @intFromBool(owned),
-            },
-        );
-        while (try iter.nextAlloc(alloc, .{})) |row| {
-            try shards.append(alloc, .{
-                .file_hash = hash,
-                .data = &.{},
-                .idx = row.idx,
-                .uri = row.uri,
-                .remote_queue = row.remote_queue != 0,
-            });
+            var iter = try shards_stmt.iteratorAlloc(
+                ShardRow,
+                alloc,
+                .{sqlite.Blob{ .data = &hash }},
+            );
+            while (try iter.nextAlloc(alloc, .{})) |row| {
+                try shards.append(alloc, .{
+                    .file_hash = hash,
+                    .data = &.{},
+                    .idx = row.idx,
+                    .uri = row.uri,
+                    .remote_queue = row.remote_queue != 0,
+                });
+            }
         }
 
         return .{
             .metadata = metadata,
             .shards = try shards.toOwnedSlice(alloc),
         };
+    }
+
+    pub fn get_shard_uri(
+        self: *ShardStore,
+        alloc: std.mem.Allocator,
+        file_hash: [shard.HASH_LENGTH]u8,
+        idx: u32,
+    ) !?[]u8 {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+
+        var stmt = try self.db.prepare(
+            \\SELECT uri
+            \\FROM local_shards
+            \\WHERE file_hash = ? AND idx = ?;
+        );
+        defer stmt.deinit();
+
+        return try stmt.oneAlloc(
+            []u8,
+            alloc,
+            .{},
+            .{ sqlite.Blob{ .data = &file_hash }, idx },
+        );
+    }
+
+    /// Computes total bytes currently stored locally by summing `shard_size` in `local_shards`.
+    // TODO: Include SQLite DB files (store.db, -wal, -shm) in used_bytes calculation.
+    pub fn used_bytes(self: *ShardStore) u64 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const total = self.db.one(
+            u64,
+            "SELECT COALESCE(SUM(shard_size), 0) FROM local_shards;",
+            .{},
+            .{},
+        ) catch return 0;
+        return total orelse 0;
     }
 
     pub fn delete_file(self: *ShardStore, hash: [shard.HASH_LENGTH]u8) !void {
@@ -395,12 +535,13 @@ fn test_persist_sharded_file(
             try f.writePositionalAll(io, shard_bytes, 0);
         }
 
-        try store.store_shard(
+        try store.store_local_shard(
             sharded.metadata.hash,
             @intCast(shard_idx),
             shard_fpath,
             true,
             remote_queue[shard_idx],
+            shard_bytes.len,
         );
     }
 }
@@ -440,8 +581,8 @@ test "ShardStore.init creates shards directory, configures pragmas, and enforces
     // Verify CHECK constraints reject owned/remote_queue values outside {0, 1}.
     const dummy_hash: [shard.HASH_LENGTH]u8 = @splat(0xaa);
     var bad_owned_stmt = try store.db.prepare(
-        \\INSERT INTO shards (file_hash, idx, uri, owned, remote_queue)
-        \\VALUES (?, ?, ?, ?, ?);
+        \\INSERT INTO local_shards (file_hash, idx, uri, owned, remote_queue, shard_size)
+        \\VALUES (?, ?, ?, ?, ?, ?);
     );
     defer bad_owned_stmt.deinit();
     try std.testing.expectError(
@@ -452,6 +593,7 @@ test "ShardStore.init creates shards directory, configures pragmas, and enforces
             "file:/shards/a_0.shard",
             @as(i64, 2),
             @as(i64, 0),
+            @as(u64, 128),
         }),
     );
     // Clear statement error state so zig-sqlite's deinit doesn't log SQLITE_CONSTRAINT on finalize.
@@ -465,6 +607,7 @@ test "ShardStore.init creates shards directory, configures pragmas, and enforces
             "file:/shards/a_1.shard",
             @as(i64, 1),
             @as(i64, 2),
+            @as(u64, 128),
         }),
     );
     _ = sqlite.c.sqlite3_reset(bad_owned_stmt.dynamic_stmt.stmt);
@@ -526,12 +669,15 @@ test "ShardStore.store_shard and get_file_shards store, sort, filter by owned, a
     try store.store_file(&file.metadata);
 
     // Insert owned shards intentionally out of order and mix with unowned shards.
-    try store.store_shard(file.metadata.hash, 5, "100.64.0.5", true, false);
-    try store.store_shard(file.metadata.hash, 1, "/shards/queued_trip_1", true, true);
-    try store.store_shard(file.metadata.hash, 3, "100.64.0.3", true, false);
-    try store.store_shard(file.metadata.hash, 0, "/shards/trip_0", true, false);
-    try store.store_shard(file.metadata.hash, 4, "/shards/unowned_trip_4", false, false);
-    try store.store_shard(file.metadata.hash, 2, "/shards/unowned_trip_2", false, true);
+    try store.store_remote_shard(file.metadata.hash, 5, "100.64.0.5");
+    try store.store_local_shard(file.metadata.hash, 1, "/shards/queued_trip_1", true, true, 1024);
+    try store.store_remote_shard(file.metadata.hash, 3, "100.64.0.3");
+    try store.store_local_shard(file.metadata.hash, 0, "/shards/trip_0", true, false, 1024);
+    try store.store_local_shard(file.metadata.hash, 4, "/shards/unowned_trip_4", false, false, 512);
+    try store.store_local_shard(file.metadata.hash, 2, "/shards/unowned_trip_2", false, true, 512);
+
+    // Only local_shards count towards used_bytes (1024 + 1024 + 512 + 512 = 3072).
+    try std.testing.expectEqual(@as(u64, 3072), store.used_bytes());
 
     const record = (try store.get_file_shards(arena.allocator(), file.metadata.hash, true)).?;
 
@@ -590,12 +736,14 @@ test "ShardStore.store_shard upserts on (file_hash, idx) conflict" {
 
     const initial = make_sharded_file(0x30, 0x40, "/local/v1.bin", 1000, 256, 4, 2);
     try store.store_file(&initial.metadata);
-    try store.store_shard(initial.metadata.hash, 2, "/shards/v1_2", true, true);
+    try store.store_local_shard(initial.metadata.hash, 2, "/shards/v1_2", true, true, 256);
+    try std.testing.expectEqual(@as(u64, 256), store.used_bytes());
 
-    // Same file_hash (0x30) and idx (2), updated metadata, remote URI, and cleared remote_queue flag.
+    // Same file_hash (0x30) and idx (2), updated metadata, promoted to remote URI.
     const updated = make_sharded_file(0x30, 0x55, "/local/v2.bin", 2048, 512, 5, 3);
     try store.store_file(&updated.metadata);
-    try store.store_shard(updated.metadata.hash, 2, "100.64.0.2", true, false);
+    try store.store_remote_shard(updated.metadata.hash, 2, "100.64.0.2");
+    try std.testing.expectEqual(@as(u64, 0), store.used_bytes());
 
     // Updated row should exist exactly once with all updated columns.
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -635,13 +783,13 @@ test "ShardStore isolates multiple files and delete_file only removes matching f
     const file_b = make_sharded_file(0x02, 0x22, "/files/b.dat", 900, 300, 3, 1);
 
     try store.store_file(&file_a.metadata);
-    try store.store_shard(file_a.metadata.hash, 0, "/shards/a_0", true, false);
-    try store.store_shard(file_a.metadata.hash, 1, "100.64.1.1", true, false);
-    try store.store_shard(file_a.metadata.hash, 4, "100.64.1.4", true, false);
+    try store.store_local_shard(file_a.metadata.hash, 0, "/shards/a_0", true, false, 128);
+    try store.store_remote_shard(file_a.metadata.hash, 1, "100.64.1.1");
+    try store.store_remote_shard(file_a.metadata.hash, 4, "100.64.1.4");
 
     try store.store_file(&file_b.metadata);
-    try store.store_shard(file_b.metadata.hash, 0, "/shards/b_0", true, false);
-    try store.store_shard(file_b.metadata.hash, 2, "100.64.2.2", true, false);
+    try store.store_local_shard(file_b.metadata.hash, 0, "/shards/b_0", true, false, 300);
+    try store.store_remote_shard(file_b.metadata.hash, 2, "100.64.2.2");
 
     // Deleting a non-existent hash is a safe no-op.
     const unknown_hash: [shard.HASH_LENGTH]u8 = @splat(0xff);
@@ -666,7 +814,7 @@ test "ShardStore isolates multiple files and delete_file only removes matching f
     // Deleting file_a again is idempotent, and re-storing works.
     try store.delete_file(file_a.metadata.hash);
     try store.store_file(&file_a.metadata);
-    try store.store_shard(file_a.metadata.hash, 3, "/shards/a_3", true, true);
+    try store.store_local_shard(file_a.metadata.hash, 3, "/shards/a_3", true, true, 128);
 
     const a_restored = (try store.get_file_shards(arena.allocator(), file_a.metadata.hash, true)).?;
     try std.testing.expectEqual(@as(usize, 4), a_restored.shards.len);
@@ -697,8 +845,8 @@ test "ShardStore persists data across deinit and re-init" {
         defer store.deinit(alloc);
 
         try store.store_file(&file.metadata);
-        try store.store_shard(file.metadata.hash, 0, "/shards/archive_0", true, true);
-        try store.store_shard(file.metadata.hash, 3, "100.64.0.1", true, false);
+        try store.store_local_shard(file.metadata.hash, 0, "/shards/archive_0", true, true, 2048);
+        try store.store_remote_shard(file.metadata.hash, 3, "100.64.0.1");
     }
 
     // Re-opening must succeed even though shards/ and the DB already exist.
@@ -810,12 +958,10 @@ test "ShardStore.get_file_shards handles allocation failures without leaking" {
     const file = make_sharded_file(0x90, 0xa0, "/data/oom_test_file.bin", 1024, 256, 4, 2);
     try store.store_file(&file.metadata);
     for (0..4) |idx| {
-        try store.store_shard(
+        try store.store_remote_shard(
             file.metadata.hash,
             @intCast(idx),
             "100.64.0.80",
-            true,
-            false,
         );
     }
 
@@ -827,7 +973,7 @@ test "ShardStore.get_file_shards handles allocation failures without leaking" {
 
     const remote_hash: [shard.HASH_LENGTH]u8 = @splat(0xab);
     for (0..3) |idx| {
-        try store.store_shard(remote_hash, @intCast(idx), "/shards/unowned_oom", false, false);
+        try store.store_local_shard(remote_hash, @intCast(idx), "/shards/unowned_oom", false, false, 256);
     }
 
     try std.testing.checkAllAllocationFailures(
@@ -1011,11 +1157,7 @@ test "ShardStore.store_file writes shard files to disk with expected URIs and re
         alloc,
         &data_received,
         &parity_received,
-        @intCast(meta.original_size),
-        @intCast(meta.shard_size),
-        meta.shard_counts,
-        meta.key,
-        meta.hash,
+        &meta,
     );
     defer alloc.free(recovered);
 
@@ -1037,14 +1179,14 @@ test "ShardStore.store_file upserts metadata and store_shard transitions queued 
 
     const v1 = make_sharded_file(0x41, 0x51, "/v1.bin", 32, 16, 2, 1);
     try store.store_file(&v1.metadata);
-    try store.store_shard(v1.metadata.hash, 0, "/shards/v1_0", true, false);
-    try store.store_shard(v1.metadata.hash, 1, "/shards/v1_1", true, true);
-    try store.store_shard(v1.metadata.hash, 2, "/shards/v1_2", true, true);
+    try store.store_local_shard(v1.metadata.hash, 0, "/shards/v1_0", true, false, 16);
+    try store.store_local_shard(v1.metadata.hash, 1, "/shards/v1_1", true, true, 16);
+    try store.store_local_shard(v1.metadata.hash, 2, "/shards/v1_2", true, true, 16);
 
-    // Upsert metadata with same file_hash and transition shard 1 from local remote_queue to peer URI.
+    // Upsert metadata with same file_hash and promote shard 1 from local remote_queue to peer URI.
     const v2 = make_sharded_file(0x41, 0x61, "/v2.bin", 16, 8, 2, 0);
     try store.store_file(&v2.metadata);
-    try store.store_shard(v2.metadata.hash, 1, "100.64.0.1", true, false);
+    try store.store_remote_shard(v2.metadata.hash, 1, "100.64.0.1");
 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -1079,7 +1221,7 @@ test "ShardStore.store_shard stores unowned shards without a files row and keeps
     defer store.deinit(alloc);
 
     const remote_hash: [shard.HASH_LENGTH]u8 = @splat(0xde);
-    try store.store_shard(remote_hash, 0, "/shards/remote_0", false, false);
+    try store.store_local_shard(remote_hash, 0, "/shards/remote_0", false, false, 64);
 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -1096,7 +1238,7 @@ test "ShardStore.store_shard stores unowned shards without a files row and keeps
     // Ensure subsequent owned file operations work cleanly.
     const valid = make_sharded_file(0x42, 0x52, "/valid.bin", 256, 64, 4, 2);
     try store.store_file(&valid.metadata);
-    try store.store_shard(valid.metadata.hash, 0, "/shards/valid_0", true, true);
+    try store.store_local_shard(valid.metadata.hash, 0, "/shards/valid_0", true, true, 64);
 
     const rec = (try store.get_file_shards(arena.allocator(), valid.metadata.hash, true)).?;
     try std.testing.expectEqual(@as(usize, 1), rec.shards.len);
@@ -1129,8 +1271,8 @@ test "ShardStore.delete_file removes files row without disturbing other files or
 
     try test_persist_sharded_file(io, alloc, &store, &file_a, &.{ false, false, false });
     try store.store_file(&file_b.metadata);
-    try store.store_shard(file_b.metadata.hash, 0, "/shards/b_0", true, false);
-    try store.store_shard(file_b.metadata.hash, 1, "/shards/b_1", true, true);
+    try store.store_local_shard(file_b.metadata.hash, 0, "/shards/b_0", true, false, 8);
+    try store.store_local_shard(file_b.metadata.hash, 1, "/shards/b_1", true, true, 8);
 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -1141,7 +1283,7 @@ test "ShardStore.delete_file removes files row without disturbing other files or
 
     const a_count_before = try store.db.one(
         i64,
-        "SELECT COUNT(*) FROM shards WHERE file_hash = ?;",
+        "SELECT COUNT(*) FROM local_shards WHERE file_hash = ?;",
         .{},
         .{sqlite.Blob{ .data = &file_a.metadata.hash }},
     );
@@ -1161,7 +1303,7 @@ test "ShardStore.delete_file removes files row without disturbing other files or
 
     const b_count_after = try store.db.one(
         i64,
-        "SELECT COUNT(*) FROM shards WHERE file_hash = ?;",
+        "SELECT COUNT(*) FROM local_shards WHERE file_hash = ?;",
         .{},
         .{sqlite.Blob{ .data = &file_b.metadata.hash }},
     );
@@ -1170,7 +1312,7 @@ test "ShardStore.delete_file removes files row without disturbing other files or
     // Document current behavior: delete_file removes only the files row without deleting shards rows or files on disk.
     const a_shards_after = try store.db.one(
         i64,
-        "SELECT COUNT(*) FROM shards WHERE file_hash = ?;",
+        "SELECT COUNT(*) FROM local_shards WHERE file_hash = ?;",
         .{},
         .{sqlite.Blob{ .data = &file_a.metadata.hash }},
     );
@@ -1229,12 +1371,12 @@ test "ShardStore.store_shard upsert preserves sibling shards" {
     const file = make_sharded_file(0x47, 0x57, "/siblings.bin", 1024, 256, 4, 2);
     try store.store_file(&file.metadata);
 
-    try store.store_shard(file.metadata.hash, 0, "/shards/s_0", true, false);
-    try store.store_shard(file.metadata.hash, 1, "/shards/s_1_queued", true, true);
-    try store.store_shard(file.metadata.hash, 2, "100.64.0.2", true, false);
+    try store.store_local_shard(file.metadata.hash, 0, "/shards/s_0", true, false, 256);
+    try store.store_local_shard(file.metadata.hash, 1, "/shards/s_1_queued", true, true, 256);
+    try store.store_remote_shard(file.metadata.hash, 2, "100.64.0.2");
 
-    // Upsert only shard 1 (clearing remote_queue with updated remote peer URI).
-    try store.store_shard(file.metadata.hash, 1, "100.64.0.9", true, false);
+    // Promote only shard 1 from local_shards into remote_shards.
+    try store.store_remote_shard(file.metadata.hash, 1, "100.64.0.9");
 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -1363,11 +1505,7 @@ test "ShardStore stores and retrieves empty original file end-to-end" {
         alloc,
         &data_received,
         &parity_received,
-        0,
-        @intCast(meta.shard_size),
-        meta.shard_counts,
-        meta.key,
-        meta.hash,
+        &meta,
     );
     defer alloc.free(recovered);
     try std.testing.expectEqual(@as(usize, 0), recovered.len);
@@ -1430,9 +1568,9 @@ test "ShardStore handles hashes and keys with embedded null bytes" {
     };
 
     try store.store_file(&file_a.metadata);
-    try store.store_shard(hash_a, 0, "/shards/null_a", true, false);
+    try store.store_local_shard(hash_a, 0, "/shards/null_a", true, false, 50);
     try store.store_file(&file_b.metadata);
-    try store.store_shard(hash_b, 0, "/shards/null_b", true, true);
+    try store.store_local_shard(hash_b, 0, "/shards/null_b", true, true, 100);
 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -1480,7 +1618,11 @@ test "ShardStore handles boundary metadata sizes and special-character URIs" {
         "/it's a shard; DROP TABLE files;--",
     };
     for (special_uris, 0..) |uri, idx| {
-        try store.store_shard(file.metadata.hash, @intCast(idx), uri, true, idx % 2 == 0);
+        if (idx == 0) {
+            try store.store_remote_shard(file.metadata.hash, @intCast(idx), uri);
+        } else {
+            try store.store_local_shard(file.metadata.hash, @intCast(idx), uri, true, idx % 2 == 0, 1024);
+        }
     }
 
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -1621,16 +1763,7 @@ fn verify_store_and_reconstruct_file(
     for (0..data_count) |i| data_received[i] = disk_shards[i];
     for (0..parity_count) |i| parity_received[i] = null;
 
-    const recovered_direct = try shard.reconstruct(
-        alloc,
-        data_received,
-        parity_received,
-        @intCast(meta.original_size),
-        @intCast(meta.shard_size),
-        meta.shard_counts,
-        meta.key,
-        meta.hash,
-    );
+    const recovered_direct = try shard.reconstruct(alloc, data_received, parity_received, &meta);
     defer alloc.free(recovered_direct);
     try std.testing.expectEqualSlices(u8, payload, recovered_direct);
 
@@ -1643,16 +1776,7 @@ fn verify_store_and_reconstruct_file(
         parity_received[i] = disk_shards[data_count + i];
     }
 
-    const recovered_parity = try shard.reconstruct(
-        alloc,
-        data_received,
-        parity_received,
-        @intCast(meta.original_size),
-        @intCast(meta.shard_size),
-        meta.shard_counts,
-        meta.key,
-        meta.hash,
-    );
+    const recovered_parity = try shard.reconstruct(alloc, data_received, parity_received, &meta);
     defer alloc.free(recovered_parity);
     try std.testing.expectEqualSlices(u8, payload, recovered_parity);
 
@@ -1896,16 +2020,7 @@ test "ShardStore persists and isolates mixed file types including larger non-ali
                 parity_received[i] = disk_shards[data_count + i];
             }
 
-            const recovered = try shard.reconstruct(
-                alloc,
-                data_received,
-                parity_received,
-                @intCast(meta.original_size),
-                @intCast(meta.shard_size),
-                meta.shard_counts,
-                meta.key,
-                meta.hash,
-            );
+            const recovered = try shard.reconstruct(alloc, data_received, parity_received, &meta);
             defer alloc.free(recovered);
             try std.testing.expectEqualSlices(u8, item.expected, recovered);
         }
@@ -2056,11 +2171,7 @@ test "ShardStore stores and reconstructs a large (~200 MiB) non-aligned video fi
         alloc,
         &data_received,
         &parity_received,
-        @intCast(meta.original_size),
-        @intCast(meta.shard_size),
-        meta.shard_counts,
-        meta.key,
-        meta.hash,
+        &meta,
     );
     defer alloc.free(recovered);
 
@@ -2143,11 +2254,7 @@ test "ShardStore persists and reconstructs a large (~300 MiB) archive (.tar.gz) 
             alloc,
             &data_received,
             &parity_received,
-            @intCast(meta.original_size),
-            @intCast(meta.shard_size),
-            meta.shard_counts,
-            meta.key,
-            meta.hash,
+            &meta,
         );
         defer alloc.free(recovered);
 
@@ -2191,9 +2298,15 @@ test "store_shard is safe under concurrent Io.Group writers" {
             remote_queue: bool,
             err_slot: *?anyerror,
         ) void {
-            s.store_shard(file_hash, idx, uri, true, remote_queue) catch |err| {
-                err_slot.* = err;
-            };
+            if (remote_queue) {
+                s.store_local_shard(file_hash, idx, uri, true, true, 512) catch |err| {
+                    err_slot.* = err;
+                };
+            } else {
+                s.store_remote_shard(file_hash, idx, uri) catch |err| {
+                    err_slot.* = err;
+                };
+            }
         }
     };
 

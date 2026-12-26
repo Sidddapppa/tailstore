@@ -189,12 +189,12 @@ pub fn reconstruct(
     alloc: std.mem.Allocator,
     data_shards: []const ?[]const u8,
     parity_shards: []const ?[]const u8,
-    original_size: usize,
-    shard_size: usize,
-    shard_counts: ShardCounts,
-    key: [KEY_LENGTH]u8,
-    expected_hash: [HASH_LENGTH]u8,
+    metadata: *const FileMetadata,
 ) ![]u8 {
+    const shard_counts = metadata.shard_counts;
+    const original_size = std.math.cast(usize, metadata.original_size) orelse return ShardError.InvalidShardSize;
+    const shard_size = std.math.cast(usize, metadata.shard_size) orelse return ShardError.InvalidShardSize;
+
     if (shard_counts.data == 0) return ShardError.InvalidShardCount;
     if (data_shards.len != shard_counts.data or parity_shards.len != shard_counts.parity) {
         return ShardError.InvalidShardCount;
@@ -304,7 +304,7 @@ pub fn reconstruct(
         assemble_output(output, data_shards, restored_storage, shard_size);
     }
 
-    if (!verify_hash(output, key, expected_hash)) {
+    if (!verify_hash(output, metadata.key, metadata.hash)) {
         return ShardError.HashMismatch;
     }
 
@@ -560,11 +560,7 @@ test "shard file, verify keyed hash, and recover from dropped data and parity sh
         alloc,
         &data_received,
         &parity_received,
-        @intCast(sharded.metadata.original_size),
-        @intCast(sharded.metadata.shard_size),
-        shard_counts,
-        sharded.metadata.key,
-        sharded.metadata.hash,
+        &sharded.metadata,
     );
     defer alloc.free(recovered);
 
@@ -592,11 +588,7 @@ test "Reconstruct file without parity" {
         alloc,
         &data_received,
         &parity_received,
-        @intCast(sharded_file.metadata.original_size),
-        @intCast(sharded_file.metadata.shard_size),
-        shard_counts,
-        sharded_file.metadata.key,
-        sharded_file.metadata.hash
+        &sharded_file.metadata,
     );
     defer alloc.free(recovered);
 
@@ -629,11 +621,7 @@ test "low-rate encoding (parity_shards > data_shards)" {
         alloc,
         &data_received,
         &parity_received,
-        @intCast(sharded.metadata.original_size),
-        @intCast(sharded.metadata.shard_size),
-        shard_counts,
-        sharded.metadata.key,
-        sharded.metadata.hash,
+        &sharded.metadata,
     );
     defer alloc.free(recovered);
 
@@ -671,11 +659,7 @@ test "GF16 large shard count with odd raw shard size" {
         alloc,
         data_received,
         parity_received,
-        @intCast(sharded.metadata.original_size),
-        @intCast(sharded.metadata.shard_size),
-        shard_counts,
-        sharded.metadata.key,
-        sharded.metadata.hash,
+        &sharded.metadata,
     );
     defer alloc.free(recovered);
 
@@ -726,11 +710,7 @@ test "empty file and zero parity shards" {
         alloc,
         &data_received,
         &parity_received,
-        @intCast(empty_sf.metadata.original_size),
-        @intCast(empty_sf.metadata.shard_size),
-        shard_counts_sf,
-        empty_sf.metadata.key,
-        empty_sf.metadata.hash,
+        &empty_sf.metadata,
     );
     defer alloc.free(recovered);
     try std.testing.expectEqual(@as(usize, 0), recovered.len);
@@ -764,16 +744,7 @@ test "key uniqueness, corruption detection, and error handling" {
 
     try std.testing.expectError(
         ShardError.InsufficientShards,
-        reconstruct(
-            alloc,
-            &too_few_data,
-            &parity_ok,
-            @intCast(a.metadata.original_size),
-            @intCast(a.metadata.shard_size),
-            shard_counts,
-            a.metadata.key,
-            a.metadata.hash,
-        ),
+        reconstruct(alloc, &too_few_data, &parity_ok, &a.metadata),
     );
 
     // Corrupted shard -> HashMismatch.
@@ -782,16 +753,7 @@ test "key uniqueness, corruption detection, and error handling" {
     for (a.data_shards(), 0..) |s, i| corrupted_data[i] = s;
     try std.testing.expectError(
         ShardError.HashMismatch,
-        reconstruct(
-            alloc,
-            &corrupted_data,
-            &parity_ok,
-            @intCast(a.metadata.original_size),
-            @intCast(a.metadata.shard_size),
-            shard_counts,
-            a.metadata.key,
-            a.metadata.hash,
-        ),
+        reconstruct(alloc, &corrupted_data, &parity_ok, &a.metadata),
     );
 
     // Zero data shards -> InvalidShardCount.
@@ -823,16 +785,7 @@ test "corrupted parity shard during recovery" {
 
     try std.testing.expectError(
         ShardError.HashMismatch,
-        reconstruct(
-            alloc,
-            &data_received,
-            &parity_received,
-            @intCast(sharded.metadata.original_size),
-            @intCast(sharded.metadata.shard_size),
-            shard_counts,
-            sharded.metadata.key,
-            sharded.metadata.hash,
-        ),
+        reconstruct(alloc, &data_received, &parity_received, &sharded.metadata),
     );
 }
 
@@ -860,11 +813,7 @@ test "reconstruct with mixed data and parity shard loss" {
         alloc,
         &data_received,
         &parity_received,
-        @intCast(sharded.metadata.original_size),
-        @intCast(sharded.metadata.shard_size),
-        shard_counts,
-        sharded.metadata.key,
-        sharded.metadata.hash,
+        &sharded.metadata,
     );
     defer alloc.free(recovered);
 
@@ -887,36 +836,18 @@ test "reconstruct rejects wrong key or expected hash" {
     var parity_received: [2]?[]const u8 = undefined;
     for (sharded.parity_shards(), 0..) |s, i| parity_received[i] = s;
 
-    var wrong_key = sharded.metadata.key;
-    wrong_key[0] ^= 0x01;
+    var wrong_key_meta = sharded.metadata;
+    wrong_key_meta.key[0] ^= 0x01;
     try std.testing.expectError(
         ShardError.HashMismatch,
-        reconstruct(
-            alloc,
-            &data_received,
-            &parity_received,
-            @intCast(sharded.metadata.original_size),
-            @intCast(sharded.metadata.shard_size),
-            shard_counts,
-            wrong_key,
-            sharded.metadata.hash,
-        ),
+        reconstruct(alloc, &data_received, &parity_received, &wrong_key_meta),
     );
 
-    var wrong_hash = sharded.metadata.hash;
-    wrong_hash[0] ^= 0x01;
+    var wrong_hash_meta = sharded.metadata;
+    wrong_hash_meta.hash[0] ^= 0x01;
     try std.testing.expectError(
         ShardError.HashMismatch,
-        reconstruct(
-            alloc,
-            &data_received,
-            &parity_received,
-            @intCast(sharded.metadata.original_size),
-            @intCast(sharded.metadata.shard_size),
-            shard_counts,
-            sharded.metadata.key,
-            wrong_hash,
-        ),
+        reconstruct(alloc, &data_received, &parity_received, &wrong_hash_meta),
     );
 }
 
@@ -937,48 +868,23 @@ test "reconstruct input validation errors" {
     for (sharded.parity_shards(), 0..) |s, i| parity_received[i] = s;
 
     // Zero data shards -> InvalidShardCount.
+    var zero_data_meta = sharded.metadata;
+    zero_data_meta.shard_counts = .{ .data = 0, .parity = 2 };
     try std.testing.expectError(
         ShardError.InvalidShardCount,
-        reconstruct(
-            alloc,
-            &.{},
-            &parity_received,
-            @intCast(sharded.metadata.original_size),
-            @intCast(sharded.metadata.shard_size),
-            .{ .data = 0, .parity = 2 },
-            sharded.metadata.key,
-            sharded.metadata.hash,
-        ),
+        reconstruct(alloc, &.{}, &parity_received, &zero_data_meta),
     );
 
     // Mismatched data_shards slice length -> InvalidShardCount.
     try std.testing.expectError(
         ShardError.InvalidShardCount,
-        reconstruct(
-            alloc,
-            data_received[0..3],
-            &parity_received,
-            @intCast(sharded.metadata.original_size),
-            @intCast(sharded.metadata.shard_size),
-            shard_counts,
-            sharded.metadata.key,
-            sharded.metadata.hash,
-        ),
+        reconstruct(alloc, data_received[0..3], &parity_received, &sharded.metadata),
     );
 
     // Mismatched parity_shards slice length -> InvalidShardCount.
     try std.testing.expectError(
         ShardError.InvalidShardCount,
-        reconstruct(
-            alloc,
-            &data_received,
-            parity_received[0..1],
-            @intCast(sharded.metadata.original_size),
-            @intCast(sharded.metadata.shard_size),
-            shard_counts,
-            sharded.metadata.key,
-            sharded.metadata.hash,
-        ),
+        reconstruct(alloc, &data_received, parity_received[0..1], &sharded.metadata),
     );
 
     // Mismatched data shard byte length -> InvalidShardSize.
@@ -986,16 +892,7 @@ test "reconstruct input validation errors" {
     bad_size_data[0] = sharded.data_shards()[0][0 .. @as(usize, @intCast(sharded.metadata.shard_size)) - 1];
     try std.testing.expectError(
         ShardError.InvalidShardSize,
-        reconstruct(
-            alloc,
-            &bad_size_data,
-            &parity_received,
-            @intCast(sharded.metadata.original_size),
-            @intCast(sharded.metadata.shard_size),
-            shard_counts,
-            sharded.metadata.key,
-            sharded.metadata.hash,
-        ),
+        reconstruct(alloc, &bad_size_data, &parity_received, &sharded.metadata),
     );
 
     // Mismatched parity shard byte length (during parity recovery) -> InvalidShardSize.
@@ -1005,31 +902,15 @@ test "reconstruct input validation errors" {
     bad_size_parity[0] = sharded.parity_shards()[0][0 .. @as(usize, @intCast(sharded.metadata.shard_size)) - 1];
     try std.testing.expectError(
         ShardError.InvalidShardSize,
-        reconstruct(
-            alloc,
-            &missing_data,
-            &bad_size_parity,
-            @intCast(sharded.metadata.original_size),
-            @intCast(sharded.metadata.shard_size),
-            shard_counts,
-            sharded.metadata.key,
-            sharded.metadata.hash,
-        ),
+        reconstruct(alloc, &missing_data, &bad_size_parity, &sharded.metadata),
     );
 
     // Zero parity shards with a missing data shard -> InsufficientShards.
+    var zero_parity_meta = sharded.metadata;
+    zero_parity_meta.shard_counts = .{ .data = 4, .parity = 0 };
     try std.testing.expectError(
         ShardError.InsufficientShards,
-        reconstruct(
-            alloc,
-            &missing_data,
-            &.{},
-            @intCast(sharded.metadata.original_size),
-            @intCast(sharded.metadata.shard_size),
-            .{ .data = 4, .parity = 0 },
-            sharded.metadata.key,
-            sharded.metadata.hash,
-        ),
+        reconstruct(alloc, &missing_data, &.{}, &zero_parity_meta),
     );
 }
 
@@ -1047,31 +928,13 @@ test "minimum valid shard counts" {
 
     // Drop first data shard.
     const drop_first = [2]?[]const u8{ null, sharded.data_shards()[1] };
-    const recovered_first = try reconstruct(
-        alloc,
-        &drop_first,
-        &parity_received,
-        @intCast(sharded.metadata.original_size),
-        @intCast(sharded.metadata.shard_size),
-        shard_counts,
-        sharded.metadata.key,
-        sharded.metadata.hash,
-    );
+    const recovered_first = try reconstruct(alloc, &drop_first, &parity_received, &sharded.metadata);
     defer alloc.free(recovered_first);
     try std.testing.expectEqualSlices(u8, payload, recovered_first);
 
     // Drop second data shard.
     const drop_second = [2]?[]const u8{ sharded.data_shards()[0], null };
-    const recovered_second = try reconstruct(
-        alloc,
-        &drop_second,
-        &parity_received,
-        @intCast(sharded.metadata.original_size),
-        @intCast(sharded.metadata.shard_size),
-        shard_counts,
-        sharded.metadata.key,
-        sharded.metadata.hash,
-    );
+    const recovered_second = try reconstruct(alloc, &drop_second, &parity_received, &sharded.metadata);
     defer alloc.free(recovered_second);
     try std.testing.expectEqualSlices(u8, payload, recovered_second);
 }
@@ -1102,11 +965,7 @@ test "exact shard-size alignment with zero padding" {
         alloc,
         &data_received,
         &parity_received,
-        @intCast(sharded.metadata.original_size),
-        @intCast(sharded.metadata.shard_size),
-        shard_counts,
-        sharded.metadata.key,
-        sharded.metadata.hash,
+        &sharded.metadata,
     );
     defer alloc.free(recovered);
 
@@ -1137,11 +996,7 @@ test "tiny payload smaller than data shard count" {
             alloc,
             &data_received,
             &parity_received,
-            @intCast(sharded.metadata.original_size),
-            @intCast(sharded.metadata.shard_size),
-            shard_counts,
-            sharded.metadata.key,
-            sharded.metadata.hash,
+            &sharded.metadata,
         );
         defer alloc.free(recovered);
 
@@ -1181,23 +1036,10 @@ fn check_reconstruct_oom(
     alloc: std.mem.Allocator,
     data_shards: []const ?[]const u8,
     parity_shards: []const ?[]const u8,
-    original_size: usize,
-    shard_size: usize,
-    shard_counts: ShardCounts,
-    key: [KEY_LENGTH]u8,
-    expected_hash: [HASH_LENGTH]u8,
+    metadata: *const FileMetadata,
     expected_payload: []const u8,
 ) !void {
-    const recovered = try reconstruct(
-        alloc,
-        data_shards,
-        parity_shards,
-        original_size,
-        shard_size,
-        shard_counts,
-        key,
-        expected_hash,
-    );
+    const recovered = try reconstruct(alloc, data_shards, parity_shards, metadata);
     defer alloc.free(recovered);
     try std.testing.expectEqualSlices(u8, expected_payload, recovered);
 }
@@ -1243,11 +1085,7 @@ test "allocation failure resilience in ShardedFile.init and reconstruct" {
         .{
             &data_received,
             &parity_received,
-            @as(usize, @intCast(sharded.metadata.original_size)),
-            @as(usize, @intCast(sharded.metadata.shard_size)),
-            shard_counts,
-            sharded.metadata.key,
-            sharded.metadata.hash,
+            &sharded.metadata,
             payload,
         },
     );
