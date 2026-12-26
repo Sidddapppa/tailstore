@@ -26,6 +26,15 @@ pub fn build(b: *std.Build) void {
     go_build.setCwd(libtailscale_dep.path("."));
     go_build.setEnvironmentVariable("CGO_ENABLED", "1");
 
+    const testcontrol_build = b.addSystemCommand(&.{
+        "go", "build", "-o",
+    });
+    const testcontrol_bin = testcontrol_build.addOutputFileArg("testcontrol");
+    testcontrol_build.addFileArg(b.path("tools/testcontrol/main.go"));
+    testcontrol_build.setCwd(libtailscale_dep.path("."));
+    const install_testcontrol = b.addInstallBinFile(testcontrol_bin, "testcontrol");
+    b.getInstallStep().dependOn(&install_testcontrol.step);
+
     const translate_c = b.addTranslateC(.{
         .root_source_file = libtailscale_dep.path("tailscale.h"),
         .target = target,
@@ -226,6 +235,49 @@ pub fn build(b: *std.Build) void {
 
     const client_test_step = b.step("test-client", "Run client unit tests");
     client_test_step.dependOn(&run_client_tests.step);
+
+    const e2e_options = b.addOptions();
+    e2e_options.addOption([]const u8, "testcontrol_bin", "zig-out/bin/testcontrol");
+    e2e_options.addOption([]const u8, "node_bin", "zig-out/bin/decentralized_nas");
+
+    const tailstore_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "tailscale", .module = tailscale_mod },
+            .{ .name = "leopard2", .module = leopard2_mod },
+            .{ .name = "mvzr", .module = mvzr_dep.module("mvzr") },
+            .{ .name = "sqlite", .module = sqlite_dep.module("sqlite") },
+        },
+    });
+    tailstore_mod.linkLibrary(leopard_lib);
+    tailstore_mod.addLibraryPath(libtailscale_so.dirname());
+    tailstore_mod.addRPath(libtailscale_so.dirname());
+    tailstore_mod.linkSystemLibrary("tailscale", .{});
+    tailstore_mod.link_libc = true;
+
+    const e2e_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/e2e.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "tailstore", .module = tailstore_mod },
+                .{ .name = "sqlite", .module = sqlite_dep.module("sqlite") },
+            },
+        }),
+    });
+    e2e_tests.root_module.addOptions("e2e_config", e2e_options);
+    e2e_tests.step.dependOn(&go_build.step);
+
+    const run_e2e_tests = b.addRunArtifact(e2e_tests);
+    run_e2e_tests.has_side_effects = true;
+    run_e2e_tests.setCwd(b.path("."));
+    run_e2e_tests.step.dependOn(b.getInstallStep());
+
+    const e2e_test_step = b.step("test-e2e", "Run multi-process E2E integration tests against local testcontrol");
+    e2e_test_step.dependOn(&run_e2e_tests.step);
 
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_shard_tests.step);
