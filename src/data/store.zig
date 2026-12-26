@@ -7,26 +7,19 @@ const DB_FILE_NAME = "store.db";
 
 pub const StoreError = error{
     NotAbsolutePath,
+    ShardCountMismatch,
 };
 
-pub const ShardRecord = struct {
-    pub const ShardInfo = struct {
-        idx: usize,
-        uri: []const u8,
-        data: shard.shard_t,
-    };
-
+pub const ShardRecords = struct {
     metadata: ?shard.FileMetadata,
     shards: []ShardInfo,
+};
 
-    pub fn deinit(self: *const ShardRecord, alloc: std.mem.Allocator) void {
-        for (self.shards) |s| {
-            alloc.free(s.uri);
-            alloc.free(s.data);
-        }
-        alloc.free(self.shards);
-        if (self.metadata) |m| alloc.free(m.file_path);
-    }
+pub const ShardInfo = struct {
+    idx: usize,
+    uri: std.Uri,
+    data: []u8,
+    uploaded: bool,
 };
 
 const FileRow = struct {
@@ -41,6 +34,7 @@ const FileRow = struct {
 const ShardRow = struct {
     idx: usize,
     uri: []const u8,
+    uploaded: i64,
 };
 
 const GET_FILE_METADATA_SQL =
@@ -54,7 +48,7 @@ const GET_FILE_METADATA_SQL =
 
 const GET_SHARDS_SQL =
     \\SELECT
-    \\    idx, uri
+    \\    idx, uri, uploaded
     \\FROM shards
     \\WHERE file_hash = ? and owned = ?
     \\ORDER BY idx ASC;
@@ -69,13 +63,18 @@ pub const ShardStore = struct {
     // - Windows: %LOCALAPPDATA%\<app>\
     // - Android: context.getFilesDir() or context.getDatabasePath(...)
     // - iOS:     Application Support/<app>/
-    pub fn init(io: std.Io, alloc: std.mem.Allocator, data_dir: []const u8) !ShardStore {
+    pub fn init(
+        io: std.Io,
+        alloc: std.mem.Allocator,
+        data_dir: []const u8,
+    ) !ShardStore {
         if (!std.fs.path.isAbsolute(data_dir)) return StoreError.NotAbsolutePath;
 
         var data_dir_handle = try std.Io.Dir.openDirAbsolute(io, data_dir, .{});
         defer data_dir_handle.close(io);
         try data_dir_handle.createDirPath(io, SHARDS_DIR_NAME);
 
+        // TODO Swap to using stack buffers
         const shards_dpath = try std.fs.path.join(
             alloc,
             &.{ data_dir, SHARDS_DIR_NAME },
@@ -123,8 +122,8 @@ pub const ShardStore = struct {
             \\CREATE TABLE IF NOT EXISTS shards (
             \\    file_hash BLOB NOT NULL,
             \\    idx INTEGER NOT NULL,
+            \\    uri TEXT,
             \\    owned INTEGER NOT NULL CHECK (owned IN (0, 1)),
-            \\    uri TEXT NOT NULL,
             \\    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
             \\    PRIMARY KEY (file_hash, idx)
             \\);
@@ -142,90 +141,12 @@ pub const ShardStore = struct {
         self.* = undefined;
     }
 
-    pub fn store_file(
-        self: *ShardStore,
-        io: std.Io,
-        sharded_file: *const shard.ShardedFile,
-    ) !bool {
-        var committed = false;
-        try self.db.exec("SAVEPOINT store_sharded_file;", .{}, .{});
-        errdefer if (!committed) {
-            self.db.exec("ROLLBACK TO SAVEPOINT store_sharded_file;", .{}, .{}) catch {};
-            self.db.exec("RELEASE SAVEPOINT store_sharded_file;", .{}, .{}) catch {};
-        };
-
-        // TODO Don't update set on conflict to avoid losing existing shard data
-        try self.db.exec(
-            \\INSERT INTO files (
-            \\    hash, key,
-            \\    original_size, shard_size,
-            \\    data_count, parity_count
-            \\) VALUES (?, ?, ?, ?, ?, ?)
-            \\ON CONFLICT(hash) DO UPDATE SET
-            \\    key = excluded.key,
-            \\    original_size = excluded.original_size,
-            \\    shard_size = excluded.shard_size,
-            \\    data_count = excluded.data_count,
-            \\    parity_count = excluded.parity_count;
-        ,
-            .{},
-            .{
-                sqlite.Blob{ .data = &sharded_file.metadata.hash },
-                sqlite.Blob{ .data = &sharded_file.metadata.key },
-                sharded_file.metadata.original_size,
-                sharded_file.metadata.shard_size,
-                sharded_file.metadata.shard_counts.data,
-                sharded_file.metadata.shard_counts.parity,
-            },
-        );
-
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        var fname_buf: [shard.HASH_LENGTH * 2 + 1 + 20]u8 = undefined;
-
-        // Relies on index 0 of sharded_file.data.shards to be a data shard
-        for (sharded_file.data.shards, 0..) |s, shard_idx| {
-            var uri: []const u8 = undefined;
-
-            switch (shard_idx) {
-                // TODO Stream shard for .remote
-                else => {
-                    const fname = try std.fmt.bufPrint(&fname_buf, "{x}_{d}", .{ &sharded_file.metadata.hash, shard_idx });
-                    var fba = std.heap.FixedBufferAllocator.init(&path_buf);
-                    const shard_fpath = try std.fs.path.join(
-                        fba.allocator(),
-                        &.{ self.shards_dpath, fname }
-                    );
-
-                    const file = try std.Io.Dir.createFileAbsolute(io, shard_fpath, .{});
-                    defer file.close(io);
-
-                    try file.writeStreamingAll(io, s);
-
-                    uri = shard_fpath[0..];
-                }
-            }
-
-            try self.store_shard(
-                sharded_file.metadata.hash,
-                shard_idx,
-                uri,
-                true,
-            );
-        }
-
-        try self.db.exec("RELEASE SAVEPOINT store_sharded_file;", .{}, .{});
-        committed = true;
-
-        return committed;
-    }
-
-    // Stores a shard's metadata atomically.
     pub fn store_shard(
         self: *ShardStore,
         file_hash: [shard.HASH_LENGTH]u8,
+        data: []const u8,
         shard_idx: usize,
-        uri: []const u8,
-        owned: bool,
+        uri: ?std.Uri,
     ) !void {
         var committed = false;
         try self.db.exec("SAVEPOINT store_shard_sp;", .{}, .{});
@@ -234,13 +155,24 @@ pub const ShardStore = struct {
             self.db.exec("RELEASE SAVEPOINT store_shard_sp;", .{}, .{}) catch {};
         };
 
+        switch (shard_idx) {
+            0 => {
+                const file = try std.Io.Dir.createFileAbsolute(io, shard_fpath, .{});
+                defer file.close(io);
+
+                try file.writeStreamingAll(io, s);
+            },
+            else => void
+        }
+
         // TODO Don't update set on conflict to avoid losing existing shard data
         var stmt = try self.db.prepare(
             \\INSERT INTO shards (
-            \\    file_hash, idx, owned, uri
-            \\) VALUES (?, ?, ?, ?)
+            \\    file_hash, idx, owned, uploaded, uri
+            \\) VALUES (?, ?, ?, ?, ?)
             \\ON CONFLICT(file_hash, idx) DO UPDATE SET
-            \\    uri = excluded.uri;
+            \\    uri = excluded.uri,
+            \\    uploaded = excluded.uploaded;
         );
         defer stmt.deinit();
         errdefer _ = sqlite.c.sqlite3_reset(stmt.dynamic_stmt.stmt);
@@ -251,6 +183,7 @@ pub const ShardStore = struct {
                 sqlite.Blob{ .data = &file_hash },
                 shard_idx,
                 @intFromBool(owned),
+                @intFromBool(uploaded),
                 uri,
             },
         );
@@ -259,15 +192,16 @@ pub const ShardStore = struct {
         committed = true;
     }
 
-    /// Returns the stored `ShardRecord` (file metadata and all shard entries sorted by
+    /// Returns the stored `ShardRecords` (file metadata and all shard entries sorted by
     /// `shard_idx` ascending) for `file_hash`, or `null` if no file record exists for it.
-    /// Caller owns the returned record and must call `record.deinit(alloc)`.
+    /// All memory backing the returned `ShardRecords` (including parsed `std.Uri` slices)
+    /// is allocated from `arena` and freed when the caller deinits `arena`.
     pub fn get_file_shards(
         self: *ShardStore,
-        alloc: std.mem.Allocator,
+        arena: std.mem.Allocator,
         hash: [shard.HASH_LENGTH]u8,
         owned: bool,
-    ) !?ShardRecord {
+    ) !?ShardRecords {
         var metadata: ?shard.FileMetadata = null;
         if (owned) {
             // Part 1: Fetch file metadata.
@@ -281,7 +215,7 @@ pub const ShardStore = struct {
             )) orelse return null;
 
             metadata = .{
-                .file_path = "",
+                .file_uri = .{ .scheme = "" },
                 .key = file_row.key,
                 .hash = file_row.hash,
                 .original_size = file_row.original_size,
@@ -291,49 +225,34 @@ pub const ShardStore = struct {
                     .parity = file_row.parity_count,
                 },
             };
-            errdefer if (metadata) |m| alloc.free(m.file_path);
         }
 
         // Part 2: Fetch all shard entries for the file.
         var shards_stmt = try self.db.prepare(GET_SHARDS_SQL);
         defer shards_stmt.deinit();
 
-        var shards: std.ArrayList(ShardRecord.ShardInfo) = .empty;
-        errdefer {
-            for (shards.items) |s| {
-                alloc.free(s.uri);
-                alloc.free(s.data);
-            }
-            shards.deinit(alloc);
-        }
-
-        var row_arena = std.heap.ArenaAllocator.init(alloc);
-        defer row_arena.deinit();
+        var shards: std.ArrayList(ShardInfo) = .empty;
 
         var iter = try shards_stmt.iteratorAlloc(
             ShardRow,
-            alloc,
+            arena,
             .{
                 sqlite.Blob{ .data = &hash },
                 @intFromBool(owned),
-            }
+            },
         );
-        while (try iter.nextAlloc(row_arena.allocator(), .{})) |row| {
-            defer _ = row_arena.reset(.retain_capacity);
-
-            const uri = try alloc.dupe(u8, row.uri);
-            errdefer alloc.free(uri);
-
-            try shards.append(alloc, .{
+        while (try iter.nextAlloc(arena, .{})) |row| {
+            try shards.append(arena, .{
                 .data = &.{},
                 .idx = row.idx,
-                .uri = uri,
+                .uri = try std.Uri.parse(row.uri),
+                .uploaded = row.uploaded != 0,
             });
         }
 
         return .{
             .metadata = metadata,
-            .shards = try shards.toOwnedSlice(alloc),
+            .shards = try shards.toOwnedSlice(arena),
         };
     }
 
@@ -349,6 +268,12 @@ pub const ShardStore = struct {
 // ============================================================================
 // Tests
 // ============================================================================
+
+fn expect_uri_equal(alloc: std.mem.Allocator, expected: []const u8, actual: std.Uri) !void {
+    const formatted = try std.fmt.allocPrint(alloc, "{f}", .{actual});
+    defer alloc.free(formatted);
+    try std.testing.expectEqualStrings(expected, formatted);
+}
 
 fn temp_data_dir(
     io: std.Io,
@@ -387,7 +312,7 @@ fn make_sharded_file(
 
     return .{
         .metadata = .{
-            .file_path = file_path,
+            .file_uri = .{ .scheme = "file", .path = .{ .raw = file_path } },
             .key = key,
             .hash = hash,
             .original_size = original_size,
@@ -402,6 +327,14 @@ fn make_sharded_file(
             .shards = &.{},
         },
     };
+}
+
+fn test_shard_size(file_size: u64, shard_counts: shard.ShardCounts) u64 {
+    const raw_size: u64 = if (file_size == 0) 1 else std.math.divCeil(u64, file_size, shard_counts.data) catch 1;
+    const min_side: u64 = @min(shard_counts.data, shard_counts.parity);
+    const max_side: u64 = @max(shard_counts.data, shard_counts.parity);
+    const parent_span: u64 = if (min_side == 0) max_side else std.math.ceilPowerOfTwoAssert(u64, min_side) +| max_side;
+    return if (parent_span > 256) (@max(@as(u64, 2), raw_size) + 1) & ~@as(u64, 1) else raw_size;
 }
 
 test "ShardStore.init creates shards directory, configures pragmas, and enforces schema" {
@@ -436,11 +369,11 @@ test "ShardStore.init creates shards directory, configures pragmas, and enforces
     defer alloc.free(journal_mode);
     try std.testing.expectEqualStrings("wal", journal_mode);
 
-    // Verify CHECK constraint rejects owned values outside {0, 1}.
+    // Verify CHECK constraints reject owned/uploaded values outside {0, 1}.
     const dummy_hash: [shard.HASH_LENGTH]u8 = @splat(0xaa);
     var bad_owned_stmt = try store.db.prepare(
-        \\INSERT INTO shards (file_hash, idx, owned, uri)
-        \\VALUES (?, ?, ?, ?);
+        \\INSERT INTO shards (file_hash, idx, owned, uploaded, uri)
+        \\VALUES (?, ?, ?, ?, ?);
     );
     defer bad_owned_stmt.deinit();
     try std.testing.expectError(
@@ -449,10 +382,23 @@ test "ShardStore.init creates shards directory, configures pragmas, and enforces
             sqlite.Blob{ .data = &dummy_hash },
             @as(usize, 0),
             @as(i64, 2),
-            "/shards/a_0.shard",
+            @as(i64, 0),
+            "file:/shards/a_0.shard",
         }),
     );
     // Clear statement error state so zig-sqlite's deinit doesn't log SQLITE_CONSTRAINT on finalize.
+    _ = sqlite.c.sqlite3_reset(bad_owned_stmt.dynamic_stmt.stmt);
+
+    try std.testing.expectError(
+        error.SQLiteConstraint,
+        bad_owned_stmt.exec(.{}, .{
+            sqlite.Blob{ .data = &dummy_hash },
+            @as(usize, 1),
+            @as(i64, 1),
+            @as(i64, 2),
+            "file:/shards/a_1.shard",
+        }),
+    );
     _ = sqlite.c.sqlite3_reset(bad_owned_stmt.dynamic_stmt.stmt);
 }
 
@@ -502,27 +448,30 @@ test "ShardStore.store_shard and get_file_shards store, sort, filter by owned, a
 
     const file = make_sharded_file(0x10, 0x20, "/data/photos/trip.jpg", 4096, 1024, 4, 2);
 
-    // Querying owned shards before any file inserts yields null.
-    const empty = try store.get_file_shards(alloc, file.metadata.hash, true);
-    try std.testing.expectEqual(@as(?ShardRecord, null), empty);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
 
-    _ = try store.store_file(io, &file);
+    // Querying owned shards before any file inserts yields null.
+    const empty = try store.get_file_shards(arena.allocator(), file.metadata.hash, true);
+    try std.testing.expectEqual(@as(?ShardRecords, null), empty);
+
+    _ = try store.store_file(io, &file, &.{});
 
     // Insert owned shards intentionally out of order and mix with unowned shards.
-    try store.store_shard(file.metadata.hash, 5, "peer-5://shards/trip_5", true);
-    try store.store_shard(file.metadata.hash, 1, "peer-1://shards/trip_1", true);
-    try store.store_shard(file.metadata.hash, 3, "peer-3://shards/trip_3", true);
-    try store.store_shard(file.metadata.hash, 0, "/shards/trip_0", true);
-    try store.store_shard(file.metadata.hash, 4, "/shards/unowned_trip_4", false);
-    try store.store_shard(file.metadata.hash, 2, "/shards/unowned_trip_2", false);
+    try store.store_shard(file.metadata.hash, 5, try std.Uri.parse("peer-5://shards/trip_5"), true, true);
+    try store.store_shard(file.metadata.hash, 1, try std.Uri.parse("peer-1://shards/trip_1"), true, false);
+    try store.store_shard(file.metadata.hash, 3, try std.Uri.parse("peer-3://shards/trip_3"), true, true);
+    try store.store_shard(file.metadata.hash, 0, try std.Uri.parse("file:/shards/trip_0"), true, false);
+    try store.store_shard(file.metadata.hash, 4, try std.Uri.parse("file:/shards/unowned_trip_4"), false, true);
+    try store.store_shard(file.metadata.hash, 2, try std.Uri.parse("file:/shards/unowned_trip_2"), false, false);
 
-    const record = (try store.get_file_shards(alloc, file.metadata.hash, true)).?;
-    defer record.deinit(alloc);
+    const record = (try store.get_file_shards(arena.allocator(), file.metadata.hash, true)).?;
 
     const meta = record.metadata.?;
     try std.testing.expectEqualSlices(u8, &file.metadata.hash, &meta.hash);
     try std.testing.expectEqualSlices(u8, &file.metadata.key, &meta.key);
-    try std.testing.expectEqualStrings("", meta.file_path);
+    try std.testing.expectEqualStrings("", meta.file_uri.scheme);
+    try std.testing.expect(meta.file_uri.path.isEmpty());
     try std.testing.expectEqual(file.metadata.original_size, meta.original_size);
     try std.testing.expectEqual(file.metadata.shard_size, meta.shard_size);
     try std.testing.expectEqual(file.metadata.shard_counts.data, meta.shard_counts.data);
@@ -532,28 +481,31 @@ test "ShardStore.store_shard and get_file_shards store, sort, filter by owned, a
 
     const expected_idxs = [_]usize{ 0, 1, 3, 5 };
     const expected_uris = [_][]const u8{
-        "/shards/trip_0",
+        "file:/shards/trip_0",
         "peer-1://shards/trip_1",
         "peer-3://shards/trip_3",
         "peer-5://shards/trip_5",
     };
+    const expected_uploaded = [_]bool{ false, false, true, true };
 
-    for (record.shards, expected_idxs, expected_uris) |s, idx, uri| {
+    for (record.shards, expected_idxs, expected_uris, expected_uploaded) |s, idx, uri, uploaded| {
         try std.testing.expectEqual(idx, s.idx);
-        try std.testing.expectEqualStrings(uri, s.uri);
+        try expect_uri_equal(alloc, uri, s.uri);
         try std.testing.expectEqual(@as(usize, 0), s.data.len);
+        try std.testing.expectEqual(uploaded, s.uploaded);
     }
 
     // Querying unowned shards returns metadata = null and only owned = false rows sorted by idx.
-    const unowned = (try store.get_file_shards(alloc, file.metadata.hash, false)).?;
-    defer unowned.deinit(alloc);
+    const unowned = (try store.get_file_shards(arena.allocator(), file.metadata.hash, false)).?;
 
     try std.testing.expectEqual(@as(?shard.FileMetadata, null), unowned.metadata);
     try std.testing.expectEqual(@as(usize, 2), unowned.shards.len);
     try std.testing.expectEqual(@as(usize, 2), unowned.shards[0].idx);
-    try std.testing.expectEqualStrings("/shards/unowned_trip_2", unowned.shards[0].uri);
+    try expect_uri_equal(alloc, "file:/shards/unowned_trip_2", unowned.shards[0].uri);
+    try std.testing.expectEqual(false, unowned.shards[0].uploaded);
     try std.testing.expectEqual(@as(usize, 4), unowned.shards[1].idx);
-    try std.testing.expectEqualStrings("/shards/unowned_trip_4", unowned.shards[1].uri);
+    try expect_uri_equal(alloc, "file:/shards/unowned_trip_4", unowned.shards[1].uri);
+    try std.testing.expectEqual(true, unowned.shards[1].uploaded);
 }
 
 test "ShardStore.store_shard upserts on (file_hash, idx) conflict" {
@@ -570,22 +522,24 @@ test "ShardStore.store_shard upserts on (file_hash, idx) conflict" {
     defer store.deinit(alloc);
 
     const initial = make_sharded_file(0x30, 0x40, "/local/v1.bin", 1000, 256, 4, 2);
-    _ = try store.store_file(io, &initial);
-    try store.store_shard(initial.metadata.hash, 2, "/shards/v1_2", true);
+    _ = try store.store_file(io, &initial, &.{});
+    try store.store_shard(initial.metadata.hash, 2, try std.Uri.parse("file:/shards/v1_2"), true, false);
 
-    // Same file_hash (0x30) and idx (2), updated metadata and URI.
+    // Same file_hash (0x30) and idx (2), updated metadata, URI, and uploaded status.
     const updated = make_sharded_file(0x30, 0x55, "/local/v2.bin", 2048, 512, 5, 3);
-    _ = try store.store_file(io, &updated);
-    try store.store_shard(updated.metadata.hash, 2, "peer-2://remote/v2_2", true);
+    _ = try store.store_file(io, &updated, &.{});
+    try store.store_shard(updated.metadata.hash, 2, try std.Uri.parse("peer-2://remote/v2_2"), true, true);
 
     // Updated row should exist exactly once with all updated columns.
-    const rec = (try store.get_file_shards(alloc, updated.metadata.hash, true)).?;
-    defer rec.deinit(alloc);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const rec = (try store.get_file_shards(arena.allocator(), updated.metadata.hash, true)).?;
 
     const meta = rec.metadata.?;
     try std.testing.expectEqualSlices(u8, &updated.metadata.hash, &meta.hash);
     try std.testing.expectEqualSlices(u8, &updated.metadata.key, &meta.key);
-    try std.testing.expectEqualStrings("", meta.file_path);
+    try std.testing.expectEqualStrings("", meta.file_uri.scheme);
+    try std.testing.expect(meta.file_uri.path.isEmpty());
     try std.testing.expectEqual(@as(u64, 2048), meta.original_size);
     try std.testing.expectEqual(@as(u64, 512), meta.shard_size);
     try std.testing.expectEqual(@as(u32, 5), meta.shard_counts.data);
@@ -593,8 +547,9 @@ test "ShardStore.store_shard upserts on (file_hash, idx) conflict" {
 
     try std.testing.expectEqual(@as(usize, 1), rec.shards.len);
     try std.testing.expectEqual(@as(usize, 2), rec.shards[0].idx);
-    try std.testing.expectEqualStrings("peer-2://remote/v2_2", rec.shards[0].uri);
+    try expect_uri_equal(alloc, "peer-2://remote/v2_2", rec.shards[0].uri);
     try std.testing.expectEqual(@as(usize, 0), rec.shards[0].data.len);
+    try std.testing.expectEqual(true, rec.shards[0].uploaded);
 }
 
 test "ShardStore isolates multiple files and delete_file only removes matching file_hash" {
@@ -613,14 +568,14 @@ test "ShardStore isolates multiple files and delete_file only removes matching f
     const file_a = make_sharded_file(0x01, 0x11, "/files/a.dat", 500, 128, 4, 2);
     const file_b = make_sharded_file(0x02, 0x22, "/files/b.dat", 900, 300, 3, 1);
 
-    _ = try store.store_file(io, &file_a);
-    try store.store_shard(file_a.metadata.hash, 0, "/shards/a_0", true);
-    try store.store_shard(file_a.metadata.hash, 1, "node-a://shards/a_1", true);
-    try store.store_shard(file_a.metadata.hash, 4, "node-a://shards/a_4", true);
+    _ = try store.store_file(io, &file_a, &.{});
+    try store.store_shard(file_a.metadata.hash, 0, try std.Uri.parse("file:/shards/a_0"), true, false);
+    try store.store_shard(file_a.metadata.hash, 1, try std.Uri.parse("node-a://shards/a_1"), true, true);
+    try store.store_shard(file_a.metadata.hash, 4, try std.Uri.parse("node-a://shards/a_4"), true, true);
 
-    _ = try store.store_file(io, &file_b);
-    try store.store_shard(file_b.metadata.hash, 0, "/shards/b_0", true);
-    try store.store_shard(file_b.metadata.hash, 2, "node-b://shards/b_2", true);
+    _ = try store.store_file(io, &file_b, &.{});
+    try store.store_shard(file_b.metadata.hash, 0, try std.Uri.parse("file:/shards/b_0"), true, false);
+    try store.store_shard(file_b.metadata.hash, 2, try std.Uri.parse("node-b://shards/b_2"), true, true);
 
     // Deleting a non-existent hash is a safe no-op.
     const unknown_hash: [shard.HASH_LENGTH]u8 = @splat(0xff);
@@ -629,33 +584,34 @@ test "ShardStore isolates multiple files and delete_file only removes matching f
     // Delete file_a and confirm file_b is unaffected.
     try store.delete_file(file_a.metadata.hash);
 
-    const a_after = try store.get_file_shards(alloc, file_a.metadata.hash, true);
-    try std.testing.expectEqual(@as(?ShardRecord, null), a_after);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
 
-    const b_after = (try store.get_file_shards(alloc, file_b.metadata.hash, true)).?;
-    defer b_after.deinit(alloc);
+    const a_after = try store.get_file_shards(arena.allocator(), file_a.metadata.hash, true);
+    try std.testing.expectEqual(@as(?ShardRecords, null), a_after);
+
+    const b_after = (try store.get_file_shards(arena.allocator(), file_b.metadata.hash, true)).?;
     try std.testing.expectEqual(@as(usize, 2), b_after.shards.len);
     try std.testing.expectEqual(@as(usize, 0), b_after.shards[0].idx);
-    try std.testing.expectEqualStrings("/shards/b_0", b_after.shards[0].uri);
+    try expect_uri_equal(alloc, "file:/shards/b_0", b_after.shards[0].uri);
     try std.testing.expectEqual(@as(usize, 2), b_after.shards[1].idx);
-    try std.testing.expectEqualStrings("node-b://shards/b_2", b_after.shards[1].uri);
+    try expect_uri_equal(alloc, "node-b://shards/b_2", b_after.shards[1].uri);
 
     // Deleting file_a again is idempotent, and re-storing works.
     try store.delete_file(file_a.metadata.hash);
-    _ = try store.store_file(io, &file_a);
-    try store.store_shard(file_a.metadata.hash, 3, "/shards/a_3", true);
+    _ = try store.store_file(io, &file_a, &.{});
+    try store.store_shard(file_a.metadata.hash, 3, try std.Uri.parse("file:/shards/a_3"), true, false);
 
-    const a_restored = (try store.get_file_shards(alloc, file_a.metadata.hash, true)).?;
-    defer a_restored.deinit(alloc);
+    const a_restored = (try store.get_file_shards(arena.allocator(), file_a.metadata.hash, true)).?;
     try std.testing.expectEqual(@as(usize, 4), a_restored.shards.len);
     try std.testing.expectEqual(@as(usize, 0), a_restored.shards[0].idx);
-    try std.testing.expectEqualStrings("/shards/a_0", a_restored.shards[0].uri);
+    try expect_uri_equal(alloc, "file:/shards/a_0", a_restored.shards[0].uri);
     try std.testing.expectEqual(@as(usize, 1), a_restored.shards[1].idx);
-    try std.testing.expectEqualStrings("node-a://shards/a_1", a_restored.shards[1].uri);
+    try expect_uri_equal(alloc, "node-a://shards/a_1", a_restored.shards[1].uri);
     try std.testing.expectEqual(@as(usize, 3), a_restored.shards[2].idx);
-    try std.testing.expectEqualStrings("/shards/a_3", a_restored.shards[2].uri);
+    try expect_uri_equal(alloc, "file:/shards/a_3", a_restored.shards[2].uri);
     try std.testing.expectEqual(@as(usize, 4), a_restored.shards[3].idx);
-    try std.testing.expectEqualStrings("node-a://shards/a_4", a_restored.shards[3].uri);
+    try expect_uri_equal(alloc, "node-a://shards/a_4", a_restored.shards[3].uri);
 }
 
 test "ShardStore persists data across deinit and re-init" {
@@ -674,9 +630,9 @@ test "ShardStore persists data across deinit and re-init" {
         var store = try ShardStore.init(io, alloc, data_dir);
         defer store.deinit(alloc);
 
-        _ = try store.store_file(io, &file);
-        try store.store_shard(file.metadata.hash, 0, "/shards/archive_0", true);
-        try store.store_shard(file.metadata.hash, 3, "peer-1://shards/archive_3", true);
+        _ = try store.store_file(io, &file, &.{});
+        try store.store_shard(file.metadata.hash, 0, try std.Uri.parse("file:/shards/archive_0"), true, false);
+        try store.store_shard(file.metadata.hash, 3, try std.Uri.parse("peer-1://shards/archive_3"), true, true);
     }
 
     // Re-opening must succeed even though shards/ and the DB already exist.
@@ -684,15 +640,20 @@ test "ShardStore persists data across deinit and re-init" {
         var reopened = try ShardStore.init(io, alloc, data_dir);
         defer reopened.deinit(alloc);
 
-        const record = (try reopened.get_file_shards(alloc, file.metadata.hash, true)).?;
-        defer record.deinit(alloc);
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
 
-        try std.testing.expectEqualStrings("", record.metadata.?.file_path);
+        const record = (try reopened.get_file_shards(arena.allocator(), file.metadata.hash, true)).?;
+
+        try std.testing.expectEqualStrings("", record.metadata.?.file_uri.scheme);
+        try std.testing.expect(record.metadata.?.file_uri.path.isEmpty());
         try std.testing.expectEqual(@as(usize, 2), record.shards.len);
         try std.testing.expectEqual(@as(usize, 0), record.shards[0].idx);
-        try std.testing.expectEqualStrings("/shards/archive_0", record.shards[0].uri);
+        try expect_uri_equal(alloc, "file:/shards/archive_0", record.shards[0].uri);
+        try std.testing.expectEqual(false, record.shards[0].uploaded);
         try std.testing.expectEqual(@as(usize, 3), record.shards[1].idx);
-        try std.testing.expectEqualStrings("peer-1://shards/archive_3", record.shards[1].uri);
+        try expect_uri_equal(alloc, "peer-1://shards/archive_3", record.shards[1].uri);
+        try std.testing.expectEqual(true, record.shards[1].uploaded);
     }
 }
 
@@ -713,7 +674,8 @@ test "ShardStore integrates end-to-end with ShardedFile.init" {
     const file_path = try temp_file_path(io, alloc, &tmp, "sample.bin");
     defer alloc.free(file_path);
 
-    var sharded = try shard.ShardedFile.init(io, alloc, file_path, .{ .data = 4, .parity = 2 });
+    const shard_counts: shard.ShardCounts = .{ .data = 4, .parity = 2 };
+    var sharded = try shard.ShardedFile.init(io, alloc, file_path, shard_counts, test_shard_size(payload.len, shard_counts));
     defer sharded.deinit(alloc);
 
     const data_dir = try temp_data_dir(io, alloc, &tmp);
@@ -722,29 +684,37 @@ test "ShardStore integrates end-to-end with ShardedFile.init" {
     var store = try ShardStore.init(io, alloc, data_dir);
     defer store.deinit(alloc);
 
-    try std.testing.expect(try store.store_file(io, &sharded));
+    const uploaded = [_]bool{ true, false, true, false, true, false };
+    try std.testing.expect(try store.store_file(io, &sharded, &uploaded));
 
-    const record = (try store.get_file_shards(alloc, sharded.metadata.hash, true)).?;
-    defer record.deinit(alloc);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+
+    const record = (try store.get_file_shards(arena.allocator(), sharded.metadata.hash, true)).?;
 
     const meta = record.metadata.?;
     try std.testing.expectEqualSlices(u8, &sharded.metadata.hash, &meta.hash);
     try std.testing.expectEqualSlices(u8, &sharded.metadata.key, &meta.key);
-    try std.testing.expectEqualStrings("", meta.file_path);
+    try std.testing.expectEqualStrings("", meta.file_uri.scheme);
+    try std.testing.expect(meta.file_uri.path.isEmpty());
     try std.testing.expectEqual(sharded.metadata.original_size, meta.original_size);
     try std.testing.expectEqual(sharded.metadata.shard_size, meta.shard_size);
     try std.testing.expectEqual(sharded.metadata.shard_counts.data, meta.shard_counts.data);
     try std.testing.expectEqual(sharded.metadata.shard_counts.parity, meta.shard_counts.parity);
 
     try std.testing.expectEqual(sharded.data.shards.len, record.shards.len);
+    for (record.shards, uploaded) |s, exp_uploaded| {
+        try std.testing.expectEqual(exp_uploaded, s.uploaded);
+    }
     for (record.shards, 0..) |s, idx| {
         try std.testing.expectEqual(idx, s.idx);
+        try std.testing.expectEqualStrings("file", s.uri.scheme);
         try std.testing.expectEqual(@as(usize, 0), s.data.len);
     }
 
     try store.delete_file(sharded.metadata.hash);
-    const after_delete = try store.get_file_shards(alloc, sharded.metadata.hash, true);
-    try std.testing.expectEqual(@as(?ShardRecord, null), after_delete);
+    const after_delete = try store.get_file_shards(arena.allocator(), sharded.metadata.hash, true);
+    try std.testing.expectEqual(@as(?ShardRecords, null), after_delete);
 }
 
 fn check_get_file_shards_oom(
@@ -754,8 +724,9 @@ fn check_get_file_shards_oom(
     owned: bool,
     expected_count: usize,
 ) !void {
-    const record = (try store.get_file_shards(alloc, file_hash, owned)).?;
-    defer record.deinit(alloc);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const record = (try store.get_file_shards(arena.allocator(), file_hash, owned)).?;
     try std.testing.expectEqual(expected_count, record.shards.len);
 }
 
@@ -773,9 +744,15 @@ test "ShardStore.get_file_shards handles allocation failures without leaking" {
     defer store.deinit(alloc);
 
     const file = make_sharded_file(0x90, 0xa0, "/data/oom_test_file.bin", 1024, 256, 4, 2);
-    _ = try store.store_file(io, &file);
+    _ = try store.store_file(io, &file, &.{});
     for (0..4) |idx| {
-        try store.store_shard(file.metadata.hash, idx, "/shards/oom_shard", true);
+        try store.store_shard(
+            file.metadata.hash,
+            idx,
+            try std.Uri.parse("peer://user:pass@node.local:8080/shards/oom_shard?v=1#frag"),
+            true,
+            true,
+        );
     }
 
     try std.testing.checkAllAllocationFailures(
@@ -786,7 +763,7 @@ test "ShardStore.get_file_shards handles allocation failures without leaking" {
 
     const remote_hash: [shard.HASH_LENGTH]u8 = @splat(0xab);
     for (0..3) |idx| {
-        try store.store_shard(remote_hash, idx, "/shards/unowned_oom", false);
+        try store.store_shard(remote_hash, idx, try std.Uri.parse("file:/shards/unowned_oom"), false, true);
     }
 
     try std.testing.checkAllAllocationFailures(
@@ -799,8 +776,12 @@ test "ShardStore.get_file_shards handles allocation failures without leaking" {
 fn read_file_exact(
     io: std.Io,
     alloc: std.mem.Allocator,
-    abs_path: []const u8,
+    uri: std.Uri,
 ) ![]u8 {
+    try std.testing.expectEqualStrings("file", uri.scheme);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const abs_path = try uri.path.toRaw(&path_buf);
+
     const f = try std.Io.Dir.openFileAbsolute(io, abs_path, .{});
     defer f.close(io);
 
@@ -916,7 +897,8 @@ test "ShardStore.store_file writes shard files to disk with expected URIs and re
     const file_path = try temp_file_path(io, alloc, &tmp, "disk_check.bin");
     defer alloc.free(file_path);
 
-    var sharded = try shard.ShardedFile.init(io, alloc, file_path, .{ .data = 4, .parity = 2 });
+    const shard_counts: shard.ShardCounts = .{ .data = 4, .parity = 2 };
+    var sharded = try shard.ShardedFile.init(io, alloc, file_path, shard_counts, test_shard_size(payload.len, shard_counts));
     defer sharded.deinit(alloc);
 
     const data_dir = try temp_data_dir(io, alloc, &tmp);
@@ -925,10 +907,12 @@ test "ShardStore.store_file writes shard files to disk with expected URIs and re
     var store = try ShardStore.init(io, alloc, data_dir);
     defer store.deinit(alloc);
 
-    try std.testing.expect(try store.store_file(io, &sharded));
+    const uploaded: [6]bool = @splat(false);
+    try std.testing.expect(try store.store_file(io, &sharded, &uploaded));
 
-    const record = (try store.get_file_shards(alloc, sharded.metadata.hash, true)).?;
-    defer record.deinit(alloc);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const record = (try store.get_file_shards(arena.allocator(), sharded.metadata.hash, true)).?;
 
     const meta = record.metadata.?;
     try std.testing.expectEqual(@as(usize, 6), record.shards.len);
@@ -940,10 +924,13 @@ test "ShardStore.store_file writes shard files to disk with expected URIs and re
     for (record.shards, 0..) |s, idx| {
         const expected_fname = try std.fmt.allocPrint(alloc, "{x}_{d}", .{ &sharded.metadata.hash, idx });
         defer alloc.free(expected_fname);
-        const expected_uri = try std.fs.path.join(alloc, &.{ store.shards_dpath, expected_fname });
-        defer alloc.free(expected_uri);
+        const expected_path = try std.fs.path.join(alloc, &.{ store.shards_dpath, expected_fname });
+        defer alloc.free(expected_path);
 
-        try std.testing.expectEqualStrings(expected_uri, s.uri);
+        try std.testing.expectEqualStrings("file", s.uri.scheme);
+        try std.testing.expectEqual(@as(?std.Uri.Component, null), s.uri.host);
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        try std.testing.expectEqualStrings(expected_path, try s.uri.path.toRaw(&path_buf));
 
         disk_shards[idx] = try read_file_exact(io, alloc, s.uri);
         loaded += 1;
@@ -994,25 +981,26 @@ test "ShardStore.store_file overwrites existing shard files on upsert" {
     var v1_s0: [16]u8 = @splat(0xaa);
     var v1_s1: [16]u8 = @splat(0xab);
     var v1_s2: [16]u8 = @splat(0xac);
-    var v1_shards = [_]shard.shard_t{ &v1_s0, &v1_s1, &v1_s2 };
+    var v1_shards = [_][]u8{ &v1_s0, &v1_s1, &v1_s2 };
 
     var v1 = make_sharded_file(0x41, 0x51, "/v1.bin", 32, 16, 2, 1);
     v1.data.shards = &v1_shards;
 
-    try std.testing.expect(try store.store_file(io, &v1));
+    try std.testing.expect(try store.store_file(io, &v1, &.{ false, true, false }));
 
     // Upsert with same file_hash, new metadata, and fewer shards (2 instead of 3) with shorter bytes.
     var v2_s0: [8]u8 = @splat(0xbb);
     var v2_s1: [8]u8 = @splat(0xbc);
-    var v2_shards = [_]shard.shard_t{ &v2_s0, &v2_s1 };
+    var v2_shards = [_][]u8{ &v2_s0, &v2_s1 };
 
     var v2 = make_sharded_file(0x41, 0x61, "/v2.bin", 16, 8, 2, 0);
     v2.data.shards = &v2_shards;
 
-    try std.testing.expect(try store.store_file(io, &v2));
+    try std.testing.expect(try store.store_file(io, &v2, &.{ true, false }));
 
-    const rec = (try store.get_file_shards(alloc, v2.metadata.hash, true)).?;
-    defer rec.deinit(alloc);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const rec = (try store.get_file_shards(arena.allocator(), v2.metadata.hash, true)).?;
 
     const meta = rec.metadata.?;
     try std.testing.expectEqualSlices(u8, &v2.metadata.key, &meta.key);
@@ -1021,6 +1009,9 @@ test "ShardStore.store_file overwrites existing shard files on upsert" {
 
     // ON CONFLICT updates indices 0 and 1 without deleting excess shard 2.
     try std.testing.expectEqual(@as(usize, 3), rec.shards.len);
+    try std.testing.expectEqual(true, rec.shards[0].uploaded);
+    try std.testing.expectEqual(false, rec.shards[1].uploaded);
+    try std.testing.expectEqual(false, rec.shards[2].uploaded);
 
     const disk0 = try read_file_exact(io, alloc, rec.shards[0].uri);
     defer alloc.free(disk0);
@@ -1049,26 +1040,29 @@ test "ShardStore.store_shard stores unowned shards without a files row and keeps
     defer store.deinit(alloc);
 
     const remote_hash: [shard.HASH_LENGTH]u8 = @splat(0xde);
-    try store.store_shard(remote_hash, 0, "/shards/remote_0", false);
+    try store.store_shard(remote_hash, 0, try std.Uri.parse("file:/shards/remote_0"), false, true);
 
-    try std.testing.expectEqual(@as(?ShardRecord, null), try store.get_file_shards(alloc, remote_hash, true));
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
 
-    const remote_rec = (try store.get_file_shards(alloc, remote_hash, false)).?;
-    defer remote_rec.deinit(alloc);
+    try std.testing.expectEqual(@as(?ShardRecords, null), try store.get_file_shards(arena.allocator(), remote_hash, true));
+
+    const remote_rec = (try store.get_file_shards(arena.allocator(), remote_hash, false)).?;
     try std.testing.expectEqual(@as(?shard.FileMetadata, null), remote_rec.metadata);
     try std.testing.expectEqual(@as(usize, 1), remote_rec.shards.len);
     try std.testing.expectEqual(@as(usize, 0), remote_rec.shards[0].idx);
-    try std.testing.expectEqualStrings("/shards/remote_0", remote_rec.shards[0].uri);
+    try expect_uri_equal(alloc, "file:/shards/remote_0", remote_rec.shards[0].uri);
+    try std.testing.expectEqual(true, remote_rec.shards[0].uploaded);
 
     // Ensure subsequent owned file operations work cleanly.
     const valid = make_sharded_file(0x42, 0x52, "/valid.bin", 256, 64, 4, 2);
-    try std.testing.expect(try store.store_file(io, &valid));
-    try store.store_shard(valid.metadata.hash, 0, "/shards/valid_0", true);
+    try std.testing.expect(try store.store_file(io, &valid, &.{}));
+    try store.store_shard(valid.metadata.hash, 0, try std.Uri.parse("file:/shards/valid_0"), true, false);
 
-    const rec = (try store.get_file_shards(alloc, valid.metadata.hash, true)).?;
-    defer rec.deinit(alloc);
+    const rec = (try store.get_file_shards(arena.allocator(), valid.metadata.hash, true)).?;
     try std.testing.expectEqual(@as(usize, 1), rec.shards.len);
-    try std.testing.expectEqualStrings("/shards/valid_0", rec.shards[0].uri);
+    try expect_uri_equal(alloc, "file:/shards/valid_0", rec.shards[0].uri);
+    try std.testing.expectEqual(false, rec.shards[0].uploaded);
 }
 
 test "ShardStore.store_file rolls back DB changes when shard file write fails mid-loop" {
@@ -1087,7 +1081,7 @@ test "ShardStore.store_file rolls back DB changes when shard file write fails mi
     var s0: [16]u8 = @splat(0x11);
     var s1: [16]u8 = @splat(0x22);
     var s2: [16]u8 = @splat(0x33);
-    var shards_slice = [_]shard.shard_t{ &s0, &s1, &s2 };
+    var shards_slice = [_][]u8{ &s0, &s1, &s2 };
 
     var file = make_sharded_file(0x43, 0x53, "/rollback.bin", 32, 16, 2, 1);
     file.data.shards = &shards_slice;
@@ -1099,11 +1093,14 @@ test "ShardStore.store_file rolls back DB changes when shard file write fails mi
     defer alloc.free(blocker_rel);
     try tmp.dir.createDirPath(io, blocker_rel);
 
-    try std.testing.expectError(error.IsDir, store.store_file(io, &file));
+    try std.testing.expectError(error.IsDir, store.store_file(io, &file, &.{ false, false, false }));
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
 
     // Verify savepoint rolled back both the files row and shard 0's row.
-    const after_fail = try store.get_file_shards(alloc, file.metadata.hash, true);
-    try std.testing.expectEqual(@as(?ShardRecord, null), after_fail);
+    const after_fail = try store.get_file_shards(arena.allocator(), file.metadata.hash, true);
+    try std.testing.expectEqual(@as(?ShardRecords, null), after_fail);
 
     const shard_count = try store.db.one(
         i64,
@@ -1115,11 +1112,42 @@ test "ShardStore.store_file rolls back DB changes when shard file write fails mi
 
     // Removing the blocker allows a subsequent store_file call to succeed cleanly.
     try tmp.dir.deleteDir(io, blocker_rel);
-    try std.testing.expect(try store.store_file(io, &file));
+    try std.testing.expect(try store.store_file(io, &file, &.{ true, false, true }));
 
-    const after_retry = (try store.get_file_shards(alloc, file.metadata.hash, true)).?;
-    defer after_retry.deinit(alloc);
+    const after_retry = (try store.get_file_shards(arena.allocator(), file.metadata.hash, true)).?;
     try std.testing.expectEqual(@as(usize, 3), after_retry.shards.len);
+    try std.testing.expectEqual(true, after_retry.shards[0].uploaded);
+    try std.testing.expectEqual(false, after_retry.shards[1].uploaded);
+    try std.testing.expectEqual(true, after_retry.shards[2].uploaded);
+}
+
+test "ShardStore.store_file rejects mismatched uploaded_shards length" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const data_dir = try temp_data_dir(io, alloc, &tmp);
+    defer alloc.free(data_dir);
+
+    var store = try ShardStore.init(io, alloc, data_dir);
+    defer store.deinit(alloc);
+
+    var s0: [8]u8 = @splat(0x01);
+    var s1: [8]u8 = @splat(0x02);
+    var shards_slice = [_][]u8{ &s0, &s1 };
+
+    var file = make_sharded_file(0x4a, 0x5a, "/mismatch.bin", 16, 8, 2, 0);
+    file.data.shards = &shards_slice;
+
+    // Too few and too many flags must fail before writing any DB rows.
+    try std.testing.expectError(StoreError.ShardCountMismatch, store.store_file(io, &file, &.{true}));
+    try std.testing.expectError(StoreError.ShardCountMismatch, store.store_file(io, &file, &.{ true, false, true }));
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    try std.testing.expectEqual(@as(?ShardRecords, null), try store.get_file_shards(arena.allocator(), file.metadata.hash, true));
 }
 
 test "ShardStore.delete_file removes files row without disturbing other files or shards table" {
@@ -1138,22 +1166,25 @@ test "ShardStore.delete_file removes files row without disturbing other files or
     var a_s0: [8]u8 = @splat(0x01);
     var a_s1: [8]u8 = @splat(0x02);
     var a_s2: [8]u8 = @splat(0x03);
-    var a_shards = [_]shard.shard_t{ &a_s0, &a_s1, &a_s2 };
+    var a_shards = [_][]u8{ &a_s0, &a_s1, &a_s2 };
 
     var file_a = make_sharded_file(0x44, 0x54, "/cascade_a.bin", 16, 8, 2, 1);
     file_a.data.shards = &a_shards;
 
     const file_b = make_sharded_file(0x45, 0x55, "/cascade_b.bin", 16, 8, 2, 1);
 
-    try std.testing.expect(try store.store_file(io, &file_a));
-    try std.testing.expect(try store.store_file(io, &file_b));
-    try store.store_shard(file_b.metadata.hash, 0, "/shards/b_0", true);
-    try store.store_shard(file_b.metadata.hash, 1, "/shards/b_1", true);
+    try std.testing.expect(try store.store_file(io, &file_a, &.{ false, false, false }));
+    try std.testing.expect(try store.store_file(io, &file_b, &.{}));
+    try store.store_shard(file_b.metadata.hash, 0, try std.Uri.parse("file:/shards/b_0"), true, false);
+    try store.store_shard(file_b.metadata.hash, 1, try std.Uri.parse("file:/shards/b_1"), true, true);
 
-    const rec_a_before = (try store.get_file_shards(alloc, file_a.metadata.hash, true)).?;
-    defer rec_a_before.deinit(alloc);
-    const saved_shard0_uri = try alloc.dupe(u8, rec_a_before.shards[0].uri);
-    defer alloc.free(saved_shard0_uri);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+
+    const rec_a_before = (try store.get_file_shards(arena.allocator(), file_a.metadata.hash, true)).?;
+    var saved_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const saved_shard0_path = try alloc.dupe(u8, try rec_a_before.shards[0].uri.path.toRaw(&saved_path_buf));
+    defer alloc.free(saved_shard0_path);
 
     const a_count_before = try store.db.one(
         i64,
@@ -1165,7 +1196,7 @@ test "ShardStore.delete_file removes files row without disturbing other files or
 
     try store.delete_file(file_a.metadata.hash);
 
-    try std.testing.expectEqual(@as(?ShardRecord, null), try store.get_file_shards(alloc, file_a.metadata.hash, true));
+    try std.testing.expectEqual(@as(?ShardRecords, null), try store.get_file_shards(arena.allocator(), file_a.metadata.hash, true));
 
     const a_files_after = try store.db.one(
         i64,
@@ -1192,7 +1223,7 @@ test "ShardStore.delete_file removes files row without disturbing other files or
     );
     try std.testing.expectEqual(@as(?i64, 3), a_shards_after);
 
-    const leftover = try std.Io.Dir.openFileAbsolute(io, saved_shard0_uri, .{});
+    const leftover = try std.Io.Dir.openFileAbsolute(io, saved_shard0_path, .{});
     leftover.close(io);
 }
 
@@ -1210,10 +1241,12 @@ test "ShardStore.get_file_shards returns empty shard slice for file with no shar
     defer store.deinit(alloc);
 
     const file = make_sharded_file(0x46, 0x56, "/no_shards.bin", 123, 64, 2, 1);
-    try std.testing.expect(try store.store_file(io, &file));
+    try std.testing.expect(try store.store_file(io, &file, &.{}));
 
-    const rec = (try store.get_file_shards(alloc, file.metadata.hash, true)).?;
-    defer rec.deinit(alloc);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+
+    const rec = (try store.get_file_shards(arena.allocator(), file.metadata.hash, true)).?;
 
     const meta = rec.metadata.?;
     try std.testing.expectEqualSlices(u8, &file.metadata.hash, &meta.hash);
@@ -1222,8 +1255,7 @@ test "ShardStore.get_file_shards returns empty shard slice for file with no shar
     try std.testing.expectEqual(@as(u64, 64), meta.shard_size);
     try std.testing.expectEqual(@as(usize, 0), rec.shards.len);
 
-    const unowned_empty = (try store.get_file_shards(alloc, file.metadata.hash, false)).?;
-    defer unowned_empty.deinit(alloc);
+    const unowned_empty = (try store.get_file_shards(arena.allocator(), file.metadata.hash, false)).?;
     try std.testing.expectEqual(@as(?shard.FileMetadata, null), unowned_empty.metadata);
     try std.testing.expectEqual(@as(usize, 0), unowned_empty.shards.len);
 }
@@ -1242,25 +1274,29 @@ test "ShardStore.store_shard upsert preserves sibling shards" {
     defer store.deinit(alloc);
 
     const file = make_sharded_file(0x47, 0x57, "/siblings.bin", 1024, 256, 4, 2);
-    try std.testing.expect(try store.store_file(io, &file));
+    try std.testing.expect(try store.store_file(io, &file, &.{}));
 
-    try store.store_shard(file.metadata.hash, 0, "/shards/s_0", true);
-    try store.store_shard(file.metadata.hash, 1, "peer-1://shards/s_1_old", true);
-    try store.store_shard(file.metadata.hash, 2, "peer-2://shards/s_2", true);
+    try store.store_shard(file.metadata.hash, 0, try std.Uri.parse("file:/shards/s_0"), true, false);
+    try store.store_shard(file.metadata.hash, 1, try std.Uri.parse("peer-1://shards/s_1_old"), true, false);
+    try store.store_shard(file.metadata.hash, 2, try std.Uri.parse("peer-2://shards/s_2"), true, true);
 
-    // Upsert only shard 1.
-    try store.store_shard(file.metadata.hash, 1, "peer-9://shards/s_1_new", true);
+    // Upsert only shard 1 (marking it uploaded with updated URI).
+    try store.store_shard(file.metadata.hash, 1, try std.Uri.parse("peer-9://shards/s_1_new"), true, true);
 
-    const rec = (try store.get_file_shards(alloc, file.metadata.hash, true)).?;
-    defer rec.deinit(alloc);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const rec = (try store.get_file_shards(arena.allocator(), file.metadata.hash, true)).?;
 
     try std.testing.expectEqual(@as(usize, 3), rec.shards.len);
     try std.testing.expectEqual(@as(usize, 0), rec.shards[0].idx);
-    try std.testing.expectEqualStrings("/shards/s_0", rec.shards[0].uri);
+    try expect_uri_equal(alloc, "file:/shards/s_0", rec.shards[0].uri);
+    try std.testing.expectEqual(false, rec.shards[0].uploaded);
     try std.testing.expectEqual(@as(usize, 1), rec.shards[1].idx);
-    try std.testing.expectEqualStrings("peer-9://shards/s_1_new", rec.shards[1].uri);
+    try expect_uri_equal(alloc, "peer-9://shards/s_1_new", rec.shards[1].uri);
+    try std.testing.expectEqual(true, rec.shards[1].uploaded);
     try std.testing.expectEqual(@as(usize, 2), rec.shards[2].idx);
-    try std.testing.expectEqualStrings("peer-2://shards/s_2", rec.shards[2].uri);
+    try expect_uri_equal(alloc, "peer-2://shards/s_2", rec.shards[2].uri);
+    try std.testing.expectEqual(true, rec.shards[2].uploaded);
 }
 
 test "ShardStore persists full file metadata and on-disk shards across deinit and re-init" {
@@ -1280,7 +1316,8 @@ test "ShardStore persists full file metadata and on-disk shards across deinit an
     const file_path = try temp_file_path(io, alloc, &tmp, "persist.bin");
     defer alloc.free(file_path);
 
-    var sharded = try shard.ShardedFile.init(io, alloc, file_path, .{ .data = 3, .parity = 2 });
+    const shard_counts: shard.ShardCounts = .{ .data = 3, .parity = 2 };
+    var sharded = try shard.ShardedFile.init(io, alloc, file_path, shard_counts, test_shard_size(payload.len, shard_counts));
     defer sharded.deinit(alloc);
 
     const data_dir = try temp_data_dir(io, alloc, &tmp);
@@ -1289,20 +1326,23 @@ test "ShardStore persists full file metadata and on-disk shards across deinit an
     {
         var store = try ShardStore.init(io, alloc, data_dir);
         defer store.deinit(alloc);
-        try std.testing.expect(try store.store_file(io, &sharded));
+        const uploaded = [_]bool{ true, false, true, false, true };
+        try std.testing.expect(try store.store_file(io, &sharded, &uploaded));
     }
 
     {
         var reopened = try ShardStore.init(io, alloc, data_dir);
         defer reopened.deinit(alloc);
 
-        const rec = (try reopened.get_file_shards(alloc, sharded.metadata.hash, true)).?;
-        defer rec.deinit(alloc);
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const rec = (try reopened.get_file_shards(arena.allocator(), sharded.metadata.hash, true)).?;
 
         const meta = rec.metadata.?;
         try std.testing.expectEqualSlices(u8, &sharded.metadata.hash, &meta.hash);
         try std.testing.expectEqualSlices(u8, &sharded.metadata.key, &meta.key);
-        try std.testing.expectEqualStrings("", meta.file_path);
+        try std.testing.expectEqualStrings("", meta.file_uri.scheme);
+    try std.testing.expect(meta.file_uri.path.isEmpty());
         try std.testing.expectEqual(sharded.metadata.original_size, meta.original_size);
         try std.testing.expectEqual(sharded.metadata.shard_size, meta.shard_size);
         try std.testing.expectEqual(sharded.metadata.shard_counts.data, meta.shard_counts.data);
@@ -1333,7 +1373,8 @@ test "ShardStore stores and retrieves empty original file end-to-end" {
     const file_path = try temp_file_path(io, alloc, &tmp, "empty.bin");
     defer alloc.free(file_path);
 
-    var sharded = try shard.ShardedFile.init(io, alloc, file_path, .{ .data = 4, .parity = 2 });
+    const shard_counts: shard.ShardCounts = .{ .data = 4, .parity = 2 };
+    var sharded = try shard.ShardedFile.init(io, alloc, file_path, shard_counts, test_shard_size(0, shard_counts));
     defer sharded.deinit(alloc);
 
     const data_dir = try temp_data_dir(io, alloc, &tmp);
@@ -1342,10 +1383,12 @@ test "ShardStore stores and retrieves empty original file end-to-end" {
     var store = try ShardStore.init(io, alloc, data_dir);
     defer store.deinit(alloc);
 
-    try std.testing.expect(try store.store_file(io, &sharded));
+    const uploaded: [6]bool = @splat(false);
+    try std.testing.expect(try store.store_file(io, &sharded, &uploaded));
 
-    const rec = (try store.get_file_shards(alloc, sharded.metadata.hash, true)).?;
-    defer rec.deinit(alloc);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const rec = (try store.get_file_shards(arena.allocator(), sharded.metadata.hash, true)).?;
 
     const meta = rec.metadata.?;
     try std.testing.expectEqual(@as(u64, 0), meta.original_size);
@@ -1413,7 +1456,7 @@ test "ShardStore handles hashes and keys with embedded null bytes" {
 
     const file_a: shard.ShardedFile = .{
         .metadata = .{
-            .file_path = "",
+            .file_uri = .{ .scheme = "" },
             .key = key_a,
             .hash = hash_a,
             .original_size = 100,
@@ -1424,7 +1467,7 @@ test "ShardStore handles hashes and keys with embedded null bytes" {
     };
     const file_b: shard.ShardedFile = .{
         .metadata = .{
-            .file_path = "",
+            .file_uri = .{ .scheme = "" },
             .key = key_b,
             .hash = hash_b,
             .original_size = 200,
@@ -1434,22 +1477,23 @@ test "ShardStore handles hashes and keys with embedded null bytes" {
         .data = .{ .storage = &.{}, .shards = &.{} },
     };
 
-    try std.testing.expect(try store.store_file(io, &file_a));
-    try store.store_shard(hash_a, 0, "/shards/null_a", true);
-    try std.testing.expect(try store.store_file(io, &file_b));
-    try store.store_shard(hash_b, 0, "/shards/null_b", true);
+    try std.testing.expect(try store.store_file(io, &file_a, &.{}));
+    try store.store_shard(hash_a, 0, try std.Uri.parse("file:/shards/null_a"), true, false);
+    try std.testing.expect(try store.store_file(io, &file_b, &.{}));
+    try store.store_shard(hash_b, 0, try std.Uri.parse("file:/shards/null_b"), true, true);
 
-    const rec_a = (try store.get_file_shards(alloc, hash_a, true)).?;
-    defer rec_a.deinit(alloc);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+
+    const rec_a = (try store.get_file_shards(arena.allocator(), hash_a, true)).?;
     try std.testing.expectEqualSlices(u8, &hash_a, &rec_a.metadata.?.hash);
     try std.testing.expectEqualSlices(u8, &key_a, &rec_a.metadata.?.key);
-    try std.testing.expectEqualStrings("/shards/null_a", rec_a.shards[0].uri);
+    try expect_uri_equal(alloc, "file:/shards/null_a", rec_a.shards[0].uri);
 
-    const rec_b = (try store.get_file_shards(alloc, hash_b, true)).?;
-    defer rec_b.deinit(alloc);
+    const rec_b = (try store.get_file_shards(arena.allocator(), hash_b, true)).?;
     try std.testing.expectEqualSlices(u8, &hash_b, &rec_b.metadata.?.hash);
     try std.testing.expectEqualSlices(u8, &key_b, &rec_b.metadata.?.key);
-    try std.testing.expectEqualStrings("/shards/null_b", rec_b.shards[0].uri);
+    try expect_uri_equal(alloc, "file:/shards/null_b", rec_b.shards[0].uri);
 }
 
 test "ShardStore handles boundary metadata sizes and special-character URIs" {
@@ -1476,19 +1520,55 @@ test "ShardStore handles boundary metadata sizes and special-character URIs" {
         std.math.maxInt(u32) - 1,
     );
 
-    try std.testing.expect(try store.store_file(io, &file));
+    try std.testing.expect(try store.store_file(io, &file, &.{}));
 
-    const special_uris = [_][]const u8{
-        "",
-        "peer://node-1/path with spaces/日本語_shard",
-        "peer://node-2/it's a shard; DROP TABLE files;--",
+    const special_uris = [_]struct {
+        uri: std.Uri,
+        expected_path: []const u8,
+    }{
+        .{
+            .uri = .{
+                .scheme = "peer",
+                .user = .{ .raw = "alice" },
+                .password = .{ .raw = "s3cr3t" },
+                .host = .{ .raw = "node-0.ts.net" },
+                .port = 9443,
+                .path = .{ .raw = "/shards/full" },
+                .query = .{ .raw = "v=2" },
+                .fragment = .{ .raw = "part0" },
+            },
+            .expected_path = "/shards/full",
+        },
+        .{
+            .uri = .{
+                .scheme = "peer",
+                .host = .{ .raw = "node-1" },
+                .path = .{ .raw = "/path with spaces/日本語_shard" },
+            },
+            .expected_path = "/path with spaces/日本語_shard",
+        },
+        .{
+            .uri = .{
+                .scheme = "peer",
+                .host = .{ .raw = "node-2" },
+                .path = .{ .raw = "/it's a shard; DROP TABLE files;--" },
+            },
+            .expected_path = "/it's a shard; DROP TABLE files;--",
+        },
     };
-    for (special_uris, 0..) |uri, idx| {
-        try store.store_shard(file.metadata.hash, idx, uri, true);
+    for (special_uris, 0..) |item, idx| {
+        try store.store_shard(file.metadata.hash, idx, item.uri, true, idx % 2 == 0);
     }
 
-    const rec = (try store.get_file_shards(alloc, file.metadata.hash, true)).?;
-    defer rec.deinit(alloc);
+    // Invalid URI scheme is rejected before writing to SQLite.
+    try std.testing.expectError(
+        error.UnexpectedCharacter,
+        store.store_shard(file.metadata.hash, 99, .{ .scheme = "" }, true, false),
+    );
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const rec = (try store.get_file_shards(arena.allocator(), file.metadata.hash, true)).?;
 
     const meta = rec.metadata.?;
     try std.testing.expectEqual(max_i64_u64, meta.original_size);
@@ -1497,9 +1577,20 @@ test "ShardStore handles boundary metadata sizes and special-character URIs" {
     try std.testing.expectEqual(@as(u32, std.math.maxInt(u32) - 1), meta.shard_counts.parity);
 
     try std.testing.expectEqual(special_uris.len, rec.shards.len);
-    for (special_uris, rec.shards) |expected_uri, actual| {
-        try std.testing.expectEqualStrings(expected_uri, actual.uri);
+    for (special_uris, rec.shards) |expected, actual| {
+        try std.testing.expectEqualStrings(expected.uri.scheme, actual.uri.scheme);
+        var path_buf: [512]u8 = undefined;
+        try std.testing.expectEqualStrings(expected.expected_path, try actual.uri.path.toRaw(&path_buf));
     }
+
+    // Verify all parsed components of the full URI round-tripped cleanly.
+    const full = rec.shards[0].uri;
+    try std.testing.expectEqualStrings("alice", full.user.?.percent_encoded);
+    try std.testing.expectEqualStrings("s3cr3t", full.password.?.percent_encoded);
+    try std.testing.expectEqualStrings("node-0.ts.net", full.host.?.percent_encoded);
+    try std.testing.expectEqual(@as(?u16, 9443), full.port);
+    try std.testing.expectEqualStrings("v=2", full.query.?.percent_encoded);
+    try std.testing.expectEqualStrings("part0", full.fragment.?.percent_encoded);
 }
 
 fn check_get_file_shards_missing_oom(
@@ -1507,8 +1598,10 @@ fn check_get_file_shards_missing_oom(
     store: *ShardStore,
     file_hash: [shard.HASH_LENGTH]u8,
 ) !void {
-    const record = try store.get_file_shards(alloc, file_hash, true);
-    try std.testing.expectEqual(@as(?ShardRecord, null), record);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const record = try store.get_file_shards(arena.allocator(), file_hash, true);
+    try std.testing.expectEqual(@as(?ShardRecords, null), record);
 }
 
 test "ShardStore.get_file_shards OOM handling for missing and zero-shard files" {
@@ -1532,7 +1625,7 @@ test "ShardStore.get_file_shards OOM handling for missing and zero-shard files" 
     );
 
     const empty_shards_file = make_sharded_file(0x49, 0x59, "/oom_zero.bin", 64, 32, 2, 1);
-    try std.testing.expect(try store.store_file(io, &empty_shards_file));
+    try std.testing.expect(try store.store_file(io, &empty_shards_file, &.{}));
 
     try std.testing.checkAllAllocationFailures(
         alloc,
@@ -1545,49 +1638,6 @@ test "ShardStore.get_file_shards OOM handling for missing and zero-shard files" 
         check_get_file_shards_oom,
         .{ &store, missing_hash, false, @as(usize, 0) },
     );
-}
-
-test "ShardRecord.deinit frees heap-allocated file_path, uris, and shard data" {
-    const alloc = std.testing.allocator;
-
-    const shards = try alloc.alloc(ShardRecord.ShardInfo, 2);
-    shards[0] = .{
-        .idx = 0,
-        .uri = try alloc.dupe(u8, "/shards/local_0"),
-        .data = try alloc.dupe(u8, "shard zero payload"),
-    };
-    shards[1] = .{
-        .idx = 1,
-        .uri = try alloc.dupe(u8, "peer://remote_1"),
-        .data = try alloc.dupe(u8, "shard one payload"),
-    };
-
-    const record: ShardRecord = .{
-        .metadata = .{
-            .file_path = try alloc.dupe(u8, "/heap/allocated/path.bin"),
-            .key = @splat(0x11),
-            .hash = @splat(0x22),
-            .original_size = 35,
-            .shard_size = 18,
-            .shard_counts = .{ .data = 2, .parity = 1 },
-        },
-        .shards = shards,
-    };
-
-    // std.testing.allocator asserts zero leaks when the test exits.
-    record.deinit(alloc);
-
-    const unowned_shards = try alloc.alloc(ShardRecord.ShardInfo, 1);
-    unowned_shards[0] = .{
-        .idx = 0,
-        .uri = try alloc.dupe(u8, "/shards/unowned_0"),
-        .data = try alloc.dupe(u8, "unowned payload"),
-    };
-    const unowned_record: ShardRecord = .{
-        .metadata = null,
-        .shards = unowned_shards,
-    };
-    unowned_record.deinit(alloc);
 }
 
 fn verify_store_and_reconstruct_file(
@@ -1611,16 +1661,22 @@ fn verify_store_and_reconstruct_file(
     const file_path = try temp_file_path(io, alloc, tmp, filename);
     defer alloc.free(file_path);
 
-    var sharded = try shard.ShardedFile.init(io, alloc, file_path, .{
+    const shard_counts: shard.ShardCounts = .{
         .data = data_count,
         .parity = parity_count,
-    });
+    };
+    var sharded = try shard.ShardedFile.init(io, alloc, file_path, shard_counts, test_shard_size(payload.len, shard_counts));
     defer sharded.deinit(alloc);
 
-    try std.testing.expect(try store.store_file(io, &sharded));
+    const uploaded = try alloc.alloc(bool, sharded.data.shards.len);
+    defer alloc.free(uploaded);
+    for (uploaded, 0..) |*flag, idx| flag.* = idx % 2 == 0;
 
-    const record = (try store.get_file_shards(alloc, sharded.metadata.hash, true)).?;
-    defer record.deinit(alloc);
+    try std.testing.expect(try store.store_file(io, &sharded, uploaded));
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const record = (try store.get_file_shards(arena.allocator(), sharded.metadata.hash, true)).?;
 
     const meta = record.metadata.?;
     try std.testing.expectEqualSlices(u8, &sharded.metadata.hash, &meta.hash);
@@ -1632,6 +1688,9 @@ fn verify_store_and_reconstruct_file(
 
     const total_shards: usize = data_count + parity_count;
     try std.testing.expectEqual(total_shards, record.shards.len);
+    for (record.shards, uploaded) |s, exp_uploaded| {
+        try std.testing.expectEqual(exp_uploaded, s.uploaded);
+    }
 
     const disk_shards = try alloc.alloc([]u8, total_shards);
     var loaded: usize = 0;
@@ -1884,8 +1943,11 @@ test "ShardStore persists and isolates mixed file types including larger non-ali
         var reopened = try ShardStore.init(io, alloc, data_dir);
         defer reopened.deinit(alloc);
 
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+
         try reopened.delete_file(txt_hash);
-        try std.testing.expectEqual(@as(?ShardRecord, null), try reopened.get_file_shards(alloc, txt_hash, true));
+        try std.testing.expectEqual(@as(?ShardRecords, null), try reopened.get_file_shards(arena.allocator(), txt_hash, true));
 
         const remaining = [_]struct {
             hash: [shard.HASH_LENGTH]u8,
@@ -1896,8 +1958,8 @@ test "ShardStore persists and isolates mixed file types including larger non-ali
         };
 
         for (remaining) |item| {
-            const rec = (try reopened.get_file_shards(alloc, item.hash, true)).?;
-            defer rec.deinit(alloc);
+            defer _ = arena.reset(.retain_capacity);
+            const rec = (try reopened.get_file_shards(arena.allocator(), item.hash, true)).?;
 
             const meta = rec.metadata.?;
             const data_count = meta.shard_counts.data;
@@ -2052,16 +2114,19 @@ test "ShardStore stores and reconstructs a large (~200 MiB) non-aligned video fi
     var file_hash: [shard.HASH_LENGTH]u8 = undefined;
     var expected_shard_size: u64 = 0;
     {
-        var sharded = try shard.ShardedFile.init(io, alloc, file_path, .{ .data = 4, .parity = 2 });
+        const shard_counts: shard.ShardCounts = .{ .data = 4, .parity = 2 };
+        var sharded = try shard.ShardedFile.init(io, alloc, file_path, shard_counts, test_shard_size(file_size, shard_counts));
         defer sharded.deinit(alloc);
 
         file_hash = sharded.metadata.hash;
         expected_shard_size = sharded.metadata.shard_size;
-        try std.testing.expect(try store.store_file(io, &sharded));
+        const uploaded: [6]bool = @splat(false);
+        try std.testing.expect(try store.store_file(io, &sharded, &uploaded));
     }
 
-    const record = (try store.get_file_shards(alloc, file_hash, true)).?;
-    defer record.deinit(alloc);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const record = (try store.get_file_shards(arena.allocator(), file_hash, true)).?;
 
     const meta = record.metadata.?;
     try std.testing.expectEqual(@as(u64, file_size), meta.original_size);
@@ -2125,12 +2190,14 @@ test "ShardStore persists and reconstructs a large (~300 MiB) archive (.tar.gz) 
         var store = try ShardStore.init(io, alloc, data_dir);
         defer store.deinit(alloc);
 
-        var sharded = try shard.ShardedFile.init(io, alloc, file_path, .{ .data = 6, .parity = 2 });
+        const shard_counts: shard.ShardCounts = .{ .data = 6, .parity = 2 };
+        var sharded = try shard.ShardedFile.init(io, alloc, file_path, shard_counts, test_shard_size(file_size, shard_counts));
         defer sharded.deinit(alloc);
 
         file_hash = sharded.metadata.hash;
         expected_shard_size = sharded.metadata.shard_size;
-        try std.testing.expect(try store.store_file(io, &sharded));
+        const uploaded: [8]bool = @splat(false);
+        try std.testing.expect(try store.store_file(io, &sharded, &uploaded));
     }
 
     // Reopen store and verify metadata, on-disk shards, parity recovery, and deletion.
@@ -2138,8 +2205,9 @@ test "ShardStore persists and reconstructs a large (~300 MiB) archive (.tar.gz) 
         var reopened = try ShardStore.init(io, alloc, data_dir);
         defer reopened.deinit(alloc);
 
-        const record = (try reopened.get_file_shards(alloc, file_hash, true)).?;
-        defer record.deinit(alloc);
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const record = (try reopened.get_file_shards(arena.allocator(), file_hash, true)).?;
 
         const meta = record.metadata.?;
         try std.testing.expectEqual(@as(u64, file_size), meta.original_size);
@@ -2180,6 +2248,6 @@ test "ShardStore persists and reconstructs a large (~300 MiB) archive (.tar.gz) 
         try expect_large_patterned_bytes(alloc, recovered, file_size, seed, &gzip_header);
 
         try reopened.delete_file(file_hash);
-        try std.testing.expectEqual(@as(?ShardRecord, null), try reopened.get_file_shards(alloc, file_hash, true));
+        try std.testing.expectEqual(@as(?ShardRecords, null), try reopened.get_file_shards(arena.allocator(), file_hash, true));
     }
 }

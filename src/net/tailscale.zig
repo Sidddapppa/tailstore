@@ -163,6 +163,32 @@ pub const Node = struct {
         return TailscaleError.NotConnected;
     }
 
+    /// Writes the node's assigned tailnet IP addresses (comma-separated) into `buf`
+    /// and returns the populated slice.
+    pub fn get_ip(self: *const Node, buf: []u8) TailscaleError![]const u8 {
+        const rc = ts.tailscale_getips(self.sd, buf.ptr, buf.len);
+        if (rc != 0) {
+            return TailscaleError.GetIpFailed;
+        }
+        return std.mem.sliceTo(buf, 0);
+    }
+
+    pub fn find_peers(self: *const Node, alloc: std.mem.Allocator) []std.Uri {
+        const status = self.get_status(alloc);
+        defer status.deinit();
+
+        var peer_uris: std.ArrayList(std.Uri) = .empty;
+
+        for (status.value.Peer) |peer| {
+            peer_uris.append(alloc, .{
+                .scheme = "remote",
+                .path = .{ .raw = peer.TailscaleIPs[0] }
+            });
+        }
+
+        return peer_uris.toOwnedSlice();
+    }
+
     // Fetches status of tailscale Node
     // BEWARE: tailscale_status_json uses a hidden allocation to fetch the JSON content
     // TODO Swap to using a callback function and free-ing the allocated JSON in the function
@@ -179,16 +205,6 @@ pub const Node = struct {
             .ignore_unknown_fields = true,
             .allocate = .alloc_always,
         });
-    }
-
-    /// Writes the node's assigned tailnet IP addresses (comma-separated) into `buf`
-    /// and returns the populated slice.
-    pub fn get_ip(self: Node, buf: []u8) TailscaleError![]const u8 {
-        const rc = ts.tailscale_getips(self.sd, buf.ptr, buf.len);
-        if (rc != 0) {
-            return TailscaleError.GetIpFailed;
-        }
-        return std.mem.sliceTo(buf, 0);
     }
 
     /// Shuts down the Tailscale node and closes file descriptors

@@ -14,6 +14,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const zdt_dep = b.dependency("zdt", .{
+        .target = target,
+        .optimize = optimize,
+    });
 
     const go_build = b.addSystemCommand(&.{
         "go", "build", "-buildmode=c-shared", "-o",
@@ -73,6 +77,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "leopard2", .module = leopard2_mod },
                 .{ .name = "mvzr", .module = mvzr_dep.module("mvzr") },
                 .{ .name = "sqlite", .module = sqlite_dep.module("sqlite") },
+                .{ .name = "zdt", .module = zdt_dep.module("zdt") },
             },
         }),
     });
@@ -130,7 +135,27 @@ pub fn build(b: *std.Build) void {
     const run_store_tests = b.addRunArtifact(store_tests);
     run_store_tests.has_side_effects = true;
 
+    const shard_split_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "leopard2", .module = leopard2_mod },
+            },
+        }),
+    });
+    shard_split_tests.root_module.linkLibrary(leopard_lib);
+    shard_split_tests.root_module.link_libc = true;
+
+    const run_shard_split_tests = b.addRunArtifact(shard_split_tests);
+    run_shard_split_tests.has_side_effects = true;
+
+    const shard_split_test_step = b.step("test-shard-split", "Run shard_split unit tests");
+    shard_split_test_step.dependOn(&run_shard_split_tests.step);
+
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_shard_tests.step);
     test_step.dependOn(&run_store_tests.step);
+    test_step.dependOn(&run_shard_split_tests.step);
 }

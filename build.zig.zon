@@ -20,6 +20,10 @@
             .url = "https://github.com/vrischmann/zig-sqlite/archive/refs/heads/master.tar.gz",
             .hash = "sqlite-3.48.0-F2R_azOoDgB4eu7BHE5c8WtBnKufFQnhD1xqD5TgTxg4",
         },
+        .zdt = .{
+            .url = "https://codeberg.org/FObersteiner/zdt/archive/v0.10.6.tar.gz",
+            .hash = "zdt-0.10.6-xr0_vC7eEQAzzfPqoENCUw638bBnPK60xs9y0LXWcKhd",
+        },
     },
     .paths = .{
         "build.zig",

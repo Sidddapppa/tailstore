@@ -4,8 +4,6 @@ const leo2 = @import("leopard2");
 pub const KEY_LENGTH = std.crypto.hash.Blake3.key_length;
 pub const HASH_LENGTH = std.crypto.hash.Blake3.digest_length;
 
-pub const shard_t: type = []u8;
-
 pub const ShardError = error{
     InvalidShardCount,
     InsufficientShards,
@@ -52,7 +50,7 @@ const ScratchBuffer = struct {
 };
 
 pub const FileMetadata = struct {
-    file_path: []const u8,
+    file_uri: std.Uri,
     key: [KEY_LENGTH]u8,
     hash: [HASH_LENGTH]u8,
     original_size: u64,
@@ -60,28 +58,26 @@ pub const FileMetadata = struct {
     shard_counts: ShardCounts,
 };
 
-const ShardCounts = struct {
+pub const ShardCounts = struct {
     data: u32,
     parity: u32,
 };
 
 pub const ShardsLayout = struct {
     storage: []u8,
-    shards: []shard_t,
+    shards: [][]u8,
 };
 
 pub const ShardedFile = struct {
     metadata: FileMetadata,
-    data: struct {
-        storage: []u8,
-        shards: []shard_t,
-    },
+    data: ShardsLayout,
 
     pub fn init(
         io: std.Io,
         alloc: std.mem.Allocator,
         file_path: []const u8,
         shard_counts: ShardCounts,
+        shard_size: u64,
     ) !ShardedFile {
         if (shard_counts.data <= 1) return ShardError.InvalidShardCount;
         if (shard_counts.parity <= 0) return ShardError.InvalidShardCount;
@@ -93,13 +89,12 @@ pub const ShardedFile = struct {
         defer file.close(io);
 
         const file_size: usize = std.math.cast(usize, try file.length(io)) orelse return ShardError.InvalidShardSize;
-        const field = leo2.leo2_codec_field(codec_ctx.codec);
-        const shard_size = try compute_shard_size(file_size, shard_counts.data, field);
+        const shard_size_usize: usize = std.math.cast(usize, shard_size) orelse return ShardError.InvalidShardSize;
 
         var key: [KEY_LENGTH]u8 = undefined;
         try io.randomSecure(&key);
 
-        const layout = try allocate_shard_layout(alloc, shard_counts, shard_size);
+        const layout = try allocate_shard_layout(alloc, shard_counts, shard_size_usize);
         errdefer {
             alloc.free(layout.storage);
             alloc.free(layout.shards);
@@ -116,16 +111,19 @@ pub const ShardedFile = struct {
         // |<------------- data region ------------->|<------- parity region -------->|
         // Wipe the zero padding section to ensure that data region is only hashing the file byte + 0s
         // to avoid re-using stale heap data
-        const data_region_len = @as(usize, shard_counts.data) * shard_size;
+        const data_region_len = @as(usize, shard_counts.data) * shard_size_usize;
         @memset(layout.storage[file_size..data_region_len], 0);
 
         const hash: [HASH_LENGTH]u8 = hash_bytes(layout.storage[0..file_size], key);
 
-        try encode_parity(alloc, codec_ctx.codec, shard_counts, shard_size, layout.shards);
+        try encode_parity(alloc, codec_ctx.codec, shard_counts, shard_size_usize, layout.shards);
 
         return .{
             .metadata = .{
-                .file_path = try alloc.dupe(u8, file_path),
+                .file_uri = .{
+                    .scheme = "file",
+                    .path = .{ .raw = try alloc.dupe(u8, file_path) },
+                },
                 .key = key,
                 .hash = hash,
                 .original_size = file_size,
@@ -142,7 +140,9 @@ pub const ShardedFile = struct {
     pub fn deinit(self: *ShardedFile, alloc: std.mem.Allocator) void {
         alloc.free(self.data.shards);
         alloc.free(self.data.storage);
-        alloc.free(self.metadata.file_path);
+        switch (self.metadata.file_uri.path) {
+            .raw, .percent_encoded => |p| alloc.free(p),
+        }
         self.* = undefined;
     }
 
@@ -383,26 +383,6 @@ fn allocate_shard_layout(
     };
 }
 
-fn compute_shard_size(
-    original_size: u64,
-    data_shards: u32,
-    field: ?leo2.leo2_field,
-) ShardError!usize {
-    const raw = std.math.divCeil(u64, original_size, data_shards) catch
-        return ShardError.InvalidShardCount;
-
-    const adjusted: u64 = if (field) |f| switch (f) {
-        leo2.LEO2_FIELD_GF16 => blk: {
-            const min_bytes = @max(@as(u64, 2), raw);
-            if (min_bytes > std.math.maxInt(usize) - 1) return ShardError.InvalidShardSize;
-            break :blk std.mem.alignForward(u64, min_bytes, 2);
-        },
-        else => @max(@as(u64, 1), raw),
-    } else raw;
-
-    return std.math.cast(usize, adjusted) orelse return ShardError.InvalidShardSize;
-}
-
 fn encode_parity(
     alloc: std.mem.Allocator,
     codec: *const leo2.leo2_codec,
@@ -511,7 +491,13 @@ fn shard_bytes_for_test(
     const file_path = try std.fs.path.join(alloc, &.{ dir_buf[0..dir_len], "payload.bin" });
     defer alloc.free(file_path);
 
-    return ShardedFile.init(io, alloc, file_path, shard_counts);
+    const raw_size: u64 = if (bytes.len == 0) 1 else std.math.divCeil(u64, bytes.len, shard_counts.data) catch 1;
+    const min_side: u64 = @min(shard_counts.data, shard_counts.parity);
+    const max_side: u64 = @max(shard_counts.data, shard_counts.parity);
+    const parent_span: u64 = if (min_side == 0) max_side else std.math.ceilPowerOfTwoAssert(u64, min_side) +| max_side;
+    const shard_size: u64 = if (parent_span > 256) (@max(@as(u64, 2), raw_size) + 1) & ~@as(u64, 1) else raw_size;
+
+    return ShardedFile.init(io, alloc, file_path, shard_counts, shard_size);
 }
 
 test "shard file, verify keyed hash, and recover from dropped data and parity shards" {
@@ -524,6 +510,8 @@ test "shard file, verify keyed hash, and recover from dropped data and parity sh
     var sharded = try shard_bytes_for_test(io, alloc, payload, shard_counts);
     defer sharded.deinit(alloc);
 
+    try std.testing.expectEqualStrings("file", sharded.metadata.file_uri.scheme);
+    try std.testing.expect(std.mem.endsWith(u8, sharded.metadata.file_uri.path.raw, "payload.bin"));
     try std.testing.expectEqual(@as(u64, payload.len), sharded.metadata.original_size);
     try std.testing.expectEqual(@as(usize, 8), sharded.data.shards.len);
     try std.testing.expectEqual(@as(usize, 5), sharded.data_shards().len);
@@ -1071,6 +1059,8 @@ test "exact shard-size alignment with zero padding" {
     defer sharded.deinit(alloc);
 
     try std.testing.expectEqual(@as(u64, 4), sharded.metadata.shard_size);
+    try std.testing.expectEqualStrings("file", sharded.metadata.file_uri.scheme);
+    try std.testing.expect(std.mem.endsWith(u8, sharded.metadata.file_uri.path.raw, "payload.bin"));
     try std.testing.expectEqual(@as(u64, payload.len), sharded.metadata.original_size);
 
     var data_received: [4]?[]const u8 = undefined;
@@ -1149,36 +1139,14 @@ test "zero-padding invariant in data region" {
     }
 }
 
-test "compute_shard_size rounding, field rules, and overflow" {
-    try std.testing.expectError(
-        ShardError.InvalidShardCount,
-        compute_shard_size(10, 0, leo2.LEO2_FIELD_GF8),
-    );
-
-    // Zero-length original payload across field modes.
-    try std.testing.expectEqual(@as(usize, 1), try compute_shard_size(0, 4, leo2.LEO2_FIELD_GF8));
-    try std.testing.expectEqual(@as(usize, 2), try compute_shard_size(0, 4, leo2.LEO2_FIELD_GF16));
-    try std.testing.expectEqual(@as(usize, 0), try compute_shard_size(0, 4, null));
-
-    // GF16 minimum of 2 bytes and even-byte alignment.
-    try std.testing.expectEqual(@as(usize, 2), try compute_shard_size(1, 4, leo2.LEO2_FIELD_GF16));
-    try std.testing.expectEqual(@as(usize, 4), try compute_shard_size(500, 200, leo2.LEO2_FIELD_GF16));
-    try std.testing.expectEqual(@as(usize, 4), try compute_shard_size(800, 200, leo2.LEO2_FIELD_GF16));
-
-    // Overflow near maxInt(usize) when aligning up for GF16.
-    try std.testing.expectError(
-        ShardError.InvalidShardSize,
-        compute_shard_size(std.math.maxInt(usize), 1, leo2.LEO2_FIELD_GF16),
-    );
-}
-
 fn check_init_oom(
     alloc: std.mem.Allocator,
     io: std.Io,
     file_path: []const u8,
     shard_counts: ShardCounts,
+    shard_size: u64,
 ) !void {
-    var sharded = try ShardedFile.init(io, alloc, file_path, shard_counts);
+    var sharded = try ShardedFile.init(io, alloc, file_path, shard_counts, shard_size);
     defer sharded.deinit(alloc);
 }
 
@@ -1228,9 +1196,10 @@ test "allocation failure resilience in ShardedFile.init and reconstruct" {
     const file_path = try std.fs.path.join(alloc, &.{ dir_buf[0..dir_len], "payload.bin" });
     defer alloc.free(file_path);
 
-    try std.testing.checkAllAllocationFailures(alloc, check_init_oom, .{ io, file_path, shard_counts });
+    const shard_size: u64 = try std.math.divCeil(u64, payload.len, shard_counts.data);
+    try std.testing.checkAllAllocationFailures(alloc, check_init_oom, .{ io, file_path, shard_counts, shard_size });
 
-    var sharded = try ShardedFile.init(io, alloc, file_path, shard_counts);
+    var sharded = try ShardedFile.init(io, alloc, file_path, shard_counts, shard_size);
     defer sharded.deinit(alloc);
 
     var data_received: [4]?[]const u8 = undefined;
