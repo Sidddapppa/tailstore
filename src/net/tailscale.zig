@@ -11,6 +11,7 @@ pub const TailscaleError = error{
     PipeFailed,
     NotConnected,
     StatusUnavailable,
+    DisconnectFailed,
 };
 
 // JSON-mapped struct from tailscale_status_json
@@ -215,11 +216,21 @@ pub const Node = struct {
         });
     }
 
-    /// Shuts down the Tailscale node and closes file descriptors
-    pub fn deinit(self: *Node) void {
-        _ = ts.tailscale_close(self.sd);
-        self.sd = -1;
+    /// Disconnects the Tailscale node from the tailnet and closes its log pipe.
+    /// Safe to call multiple times; subsequent calls are no-ops.
+    pub fn disconnect(self: *Node) TailscaleError!void {
+        if (self.sd < 0) return;
 
+        const rc = ts.tailscale_close(self.sd);
+        self.sd = -1;
+        self.close_fds();
+
+        if (rc != 0) {
+            return TailscaleError.DisconnectFailed;
+        }
+    }
+
+    fn close_fds(self: *Node) void {
         for (&self.fds) |*maybe_fd| {
             if (maybe_fd.*) |fd| {
                 std.Io.Threaded.closeFd(fd);
@@ -315,7 +326,7 @@ test "Node.find_peers compiles and handles an unconnected node without leaking" 
         .hostname = "tailstore-test",
         .state_dir = state_dir,
     });
-    defer node.deinit();
+    defer node.disconnect() catch {};
 
     if (node.find_peers(alloc)) |peers| {
         defer {
@@ -326,4 +337,40 @@ test "Node.find_peers compiles and handles an unconnected node without leaking" 
     } else |err| {
         try std.testing.expectEqual(TailscaleError.StatusUnavailable, err);
     }
+}
+
+test "Node.disconnect closes handle and fds idempotently" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, dir_buf[0..std.fs.max_path_bytes]);
+    dir_buf[dir_len] = 0;
+    const state_dir: [:0]const u8 = dir_buf[0..dir_len :0];
+
+    var node = try Node.init(.{
+        .hostname = "tailstore-disconnect-test",
+        .state_dir = state_dir,
+    });
+    defer node.disconnect() catch {};
+
+    try std.testing.expect(node.sd >= 0);
+    try std.testing.expect(node.fds[0] != null);
+    try std.testing.expect(node.fds[1] != null);
+
+    try node.disconnect();
+    try std.testing.expectEqual(@as(ts.tailscale, -1), node.sd);
+    try std.testing.expectEqual(@as(?std.posix.fd_t, null), node.fds[0]);
+    try std.testing.expectEqual(@as(?std.posix.fd_t, null), node.fds[1]);
+
+    // Subsequent disconnect calls are safe no-ops
+    try node.disconnect();
+
+    // Operations on a disconnected node fail cleanly
+    try std.testing.expectError(TailscaleError.StatusUnavailable, node.get_status(alloc));
+    var ip_buf: [128]u8 = @splat(0);
+    try std.testing.expectError(TailscaleError.GetIpFailed, node.get_ip(&ip_buf));
 }

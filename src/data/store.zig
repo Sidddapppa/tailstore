@@ -24,7 +24,7 @@ const FileRow = struct {
 };
 
 const ShardRow = struct {
-    idx: usize,
+    idx: u32,
     uri: []const u8,
     remote_queue: i64,
 };
@@ -47,7 +47,10 @@ const GET_SHARDS_SQL =
 ;
 
 pub const ShardStore = struct {
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
     db: sqlite.Db,
+    // TODO Remove
     shards_dpath: []u8,
 
     // Recommended writable directories for `data_dir`:
@@ -123,6 +126,7 @@ pub const ShardStore = struct {
         , .{}, .{});
 
         return .{
+            .io = io,
             .db = db,
             .shards_dpath = shards_dpath,
         };
@@ -138,6 +142,9 @@ pub const ShardStore = struct {
         self: *ShardStore,
         metadata: *const shard.FileMetadata,
     ) !void {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+
         var committed = false;
         try self.db.exec("SAVEPOINT store_file_sp;", .{}, .{});
         errdefer if (!committed) {
@@ -180,11 +187,14 @@ pub const ShardStore = struct {
     pub fn store_shard(
         self: *ShardStore,
         file_hash: [shard.HASH_LENGTH]u8,
-        shard_idx: usize,
+        shard_idx: u32,
         uri: []const u8,
         owned: bool,
         remote_queue: bool,
     ) !void {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+
         var committed = false;
         try self.db.exec("SAVEPOINT store_shard_sp;", .{}, .{});
         errdefer if (!committed) {
@@ -227,6 +237,9 @@ pub const ShardStore = struct {
         hash: [shard.HASH_LENGTH]u8,
         owned: bool,
     ) !?ShardRecords {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+
         var metadata: ?shard.FileMetadata = null;
         if (owned) {
             // Part 1: Fetch file metadata.
@@ -283,6 +296,9 @@ pub const ShardStore = struct {
     }
 
     pub fn delete_file(self: *ShardStore, hash: [shard.HASH_LENGTH]u8) !void {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+
         try self.db.exec(
             "DELETE FROM files WHERE hash = ?;",
             .{},
@@ -381,7 +397,7 @@ fn test_persist_sharded_file(
 
         try store.store_shard(
             sharded.metadata.hash,
-            shard_idx,
+            @intCast(shard_idx),
             shard_fpath,
             true,
             remote_queue[shard_idx],
@@ -530,7 +546,7 @@ test "ShardStore.store_shard and get_file_shards store, sort, filter by owned, a
 
     try std.testing.expectEqual(@as(usize, 4), record.shards.len);
 
-    const expected_idxs = [_]usize{ 0, 1, 3, 5 };
+    const expected_idxs = [_]u32{ 0, 1, 3, 5 };
     const expected_uris = [_][]const u8{
         "/shards/trip_0",
         "/shards/queued_trip_1",
@@ -551,10 +567,10 @@ test "ShardStore.store_shard and get_file_shards store, sort, filter by owned, a
 
     try std.testing.expectEqual(@as(?shard.FileMetadata, null), unowned.metadata);
     try std.testing.expectEqual(@as(usize, 2), unowned.shards.len);
-    try std.testing.expectEqual(@as(usize, 2), unowned.shards[0].idx);
+    try std.testing.expectEqual(@as(u32, 2), unowned.shards[0].idx);
     try std.testing.expectEqualStrings("/shards/unowned_trip_2", unowned.shards[0].uri);
     try std.testing.expectEqual(true, unowned.shards[0].remote_queue);
-    try std.testing.expectEqual(@as(usize, 4), unowned.shards[1].idx);
+    try std.testing.expectEqual(@as(u32, 4), unowned.shards[1].idx);
     try std.testing.expectEqualStrings("/shards/unowned_trip_4", unowned.shards[1].uri);
     try std.testing.expectEqual(false, unowned.shards[1].remote_queue);
 }
@@ -596,7 +612,7 @@ test "ShardStore.store_shard upserts on (file_hash, idx) conflict" {
     try std.testing.expectEqual(@as(u32, 3), meta.shard_counts.parity);
 
     try std.testing.expectEqual(@as(usize, 1), rec.shards.len);
-    try std.testing.expectEqual(@as(usize, 2), rec.shards[0].idx);
+    try std.testing.expectEqual(@as(u32, 2), rec.shards[0].idx);
     try std.testing.expectEqualStrings("100.64.0.2", rec.shards[0].uri);
     try std.testing.expectEqual(@as(usize, 0), rec.shards[0].data.len);
     try std.testing.expectEqual(false, rec.shards[0].remote_queue);
@@ -642,9 +658,9 @@ test "ShardStore isolates multiple files and delete_file only removes matching f
 
     const b_after = (try store.get_file_shards(arena.allocator(), file_b.metadata.hash, true)).?;
     try std.testing.expectEqual(@as(usize, 2), b_after.shards.len);
-    try std.testing.expectEqual(@as(usize, 0), b_after.shards[0].idx);
+    try std.testing.expectEqual(@as(u32, 0), b_after.shards[0].idx);
     try std.testing.expectEqualStrings("/shards/b_0", b_after.shards[0].uri);
-    try std.testing.expectEqual(@as(usize, 2), b_after.shards[1].idx);
+    try std.testing.expectEqual(@as(u32, 2), b_after.shards[1].idx);
     try std.testing.expectEqualStrings("100.64.2.2", b_after.shards[1].uri);
 
     // Deleting file_a again is idempotent, and re-storing works.
@@ -654,13 +670,13 @@ test "ShardStore isolates multiple files and delete_file only removes matching f
 
     const a_restored = (try store.get_file_shards(arena.allocator(), file_a.metadata.hash, true)).?;
     try std.testing.expectEqual(@as(usize, 4), a_restored.shards.len);
-    try std.testing.expectEqual(@as(usize, 0), a_restored.shards[0].idx);
+    try std.testing.expectEqual(@as(u32, 0), a_restored.shards[0].idx);
     try std.testing.expectEqualStrings("/shards/a_0", a_restored.shards[0].uri);
-    try std.testing.expectEqual(@as(usize, 1), a_restored.shards[1].idx);
+    try std.testing.expectEqual(@as(u32, 1), a_restored.shards[1].idx);
     try std.testing.expectEqualStrings("100.64.1.1", a_restored.shards[1].uri);
-    try std.testing.expectEqual(@as(usize, 3), a_restored.shards[2].idx);
+    try std.testing.expectEqual(@as(u32, 3), a_restored.shards[2].idx);
     try std.testing.expectEqualStrings("/shards/a_3", a_restored.shards[2].uri);
-    try std.testing.expectEqual(@as(usize, 4), a_restored.shards[3].idx);
+    try std.testing.expectEqual(@as(u32, 4), a_restored.shards[3].idx);
     try std.testing.expectEqualStrings("100.64.1.4", a_restored.shards[3].uri);
 }
 
@@ -697,10 +713,10 @@ test "ShardStore persists data across deinit and re-init" {
 
         try std.testing.expectEqualStrings("", record.metadata.?.file_uri);
         try std.testing.expectEqual(@as(usize, 2), record.shards.len);
-        try std.testing.expectEqual(@as(usize, 0), record.shards[0].idx);
+        try std.testing.expectEqual(@as(u32, 0), record.shards[0].idx);
         try std.testing.expectEqualStrings("/shards/archive_0", record.shards[0].uri);
         try std.testing.expectEqual(true, record.shards[0].remote_queue);
-        try std.testing.expectEqual(@as(usize, 3), record.shards[1].idx);
+        try std.testing.expectEqual(@as(u32, 3), record.shards[1].idx);
         try std.testing.expectEqualStrings("100.64.0.1", record.shards[1].uri);
         try std.testing.expectEqual(false, record.shards[1].remote_queue);
     }
@@ -755,7 +771,7 @@ test "ShardStore integrates end-to-end with ShardedFile.init" {
         try std.testing.expectEqual(exp_queued, s.remote_queue);
     }
     for (record.shards, 0..) |s, idx| {
-        try std.testing.expectEqual(idx, s.idx);
+        try std.testing.expectEqual(@as(u32, @intCast(idx)), s.idx);
         try std.testing.expect(std.fs.path.isAbsolute(s.uri));
         try std.testing.expectEqual(@as(usize, 0), s.data.len);
     }
@@ -796,7 +812,7 @@ test "ShardStore.get_file_shards handles allocation failures without leaking" {
     for (0..4) |idx| {
         try store.store_shard(
             file.metadata.hash,
-            idx,
+            @intCast(idx),
             "100.64.0.80",
             true,
             false,
@@ -811,7 +827,7 @@ test "ShardStore.get_file_shards handles allocation failures without leaking" {
 
     const remote_hash: [shard.HASH_LENGTH]u8 = @splat(0xab);
     for (0..3) |idx| {
-        try store.store_shard(remote_hash, idx, "/shards/unowned_oom", false, false);
+        try store.store_shard(remote_hash, @intCast(idx), "/shards/unowned_oom", false, false);
     }
 
     try std.testing.checkAllAllocationFailures(
@@ -1073,7 +1089,7 @@ test "ShardStore.store_shard stores unowned shards without a files row and keeps
     const remote_rec = (try store.get_file_shards(arena.allocator(), remote_hash, false)).?;
     try std.testing.expectEqual(@as(?shard.FileMetadata, null), remote_rec.metadata);
     try std.testing.expectEqual(@as(usize, 1), remote_rec.shards.len);
-    try std.testing.expectEqual(@as(usize, 0), remote_rec.shards[0].idx);
+    try std.testing.expectEqual(@as(u32, 0), remote_rec.shards[0].idx);
     try std.testing.expectEqualStrings("/shards/remote_0", remote_rec.shards[0].uri);
     try std.testing.expectEqual(false, remote_rec.shards[0].remote_queue);
 
@@ -1225,13 +1241,13 @@ test "ShardStore.store_shard upsert preserves sibling shards" {
     const rec = (try store.get_file_shards(arena.allocator(), file.metadata.hash, true)).?;
 
     try std.testing.expectEqual(@as(usize, 3), rec.shards.len);
-    try std.testing.expectEqual(@as(usize, 0), rec.shards[0].idx);
+    try std.testing.expectEqual(@as(u32, 0), rec.shards[0].idx);
     try std.testing.expectEqualStrings("/shards/s_0", rec.shards[0].uri);
     try std.testing.expectEqual(false, rec.shards[0].remote_queue);
-    try std.testing.expectEqual(@as(usize, 1), rec.shards[1].idx);
+    try std.testing.expectEqual(@as(u32, 1), rec.shards[1].idx);
     try std.testing.expectEqualStrings("100.64.0.9", rec.shards[1].uri);
     try std.testing.expectEqual(false, rec.shards[1].remote_queue);
-    try std.testing.expectEqual(@as(usize, 2), rec.shards[2].idx);
+    try std.testing.expectEqual(@as(u32, 2), rec.shards[2].idx);
     try std.testing.expectEqualStrings("100.64.0.2", rec.shards[2].uri);
     try std.testing.expectEqual(false, rec.shards[2].remote_queue);
 }
@@ -1286,7 +1302,7 @@ test "ShardStore persists full file metadata and on-disk shards across deinit an
 
         try std.testing.expectEqual(sharded.data.shards.len, rec.shards.len);
         for (rec.shards, 0..) |s, idx| {
-            try std.testing.expectEqual(idx, s.idx);
+            try std.testing.expectEqual(@as(u32, @intCast(idx)), s.idx);
             const disk_bytes = try read_file_exact(io, alloc, s.uri);
             defer alloc.free(disk_bytes);
             try std.testing.expectEqualSlices(u8, sharded.data.shards[idx], disk_bytes);
@@ -1464,7 +1480,7 @@ test "ShardStore handles boundary metadata sizes and special-character URIs" {
         "/it's a shard; DROP TABLE files;--",
     };
     for (special_uris, 0..) |uri, idx| {
-        try store.store_shard(file.metadata.hash, idx, uri, true, idx % 2 == 0);
+        try store.store_shard(file.metadata.hash, @intCast(idx), uri, true, idx % 2 == 0);
     }
 
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -1590,7 +1606,7 @@ fn verify_store_and_reconstruct_file(
     }
 
     for (record.shards, 0..) |s, idx| {
-        try std.testing.expectEqual(idx, s.idx);
+        try std.testing.expectEqual(@as(u32, @intCast(idx)), s.idx);
         disk_shards[idx] = try read_file_exact(io, alloc, s.uri);
         loaded += 1;
         try std.testing.expectEqualSlices(u8, sharded.data.shards[idx], disk_shards[idx]);
@@ -2139,5 +2155,74 @@ test "ShardStore persists and reconstructs a large (~300 MiB) archive (.tar.gz) 
 
         try reopened.delete_file(file_hash);
         try std.testing.expectEqual(@as(?ShardRecords, null), try reopened.get_file_shards(arena.allocator(), file_hash, true));
+    }
+}
+
+test "store_shard is safe under concurrent Io.Group writers" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const data_dir = try temp_data_dir(io, alloc, &tmp);
+    defer alloc.free(data_dir);
+
+    var store = try ShardStore.init(io, alloc, data_dir);
+    defer store.deinit(alloc);
+
+    const num_shards = 16;
+    const sharded = make_sharded_file(0x5a, 0x33, "/tmp/concurrent.bin", 4096, 512, 12, 4);
+    try store.store_file(&sharded.metadata);
+
+    var errors: [num_shards]?anyerror = @splat(null);
+    var uri_bufs: [num_shards][32]u8 = undefined;
+    var uris: [num_shards][]const u8 = undefined;
+    for (0..num_shards) |i| {
+        uris[i] = try std.fmt.bufPrint(&uri_bufs[i], "100.64.0.{d}", .{i + 1});
+    }
+
+    const Worker = struct {
+        fn run(
+            s: *ShardStore,
+            file_hash: [shard.HASH_LENGTH]u8,
+            idx: u32,
+            uri: []const u8,
+            remote_queue: bool,
+            err_slot: *?anyerror,
+        ) void {
+            s.store_shard(file_hash, idx, uri, true, remote_queue) catch |err| {
+                err_slot.* = err;
+            };
+        }
+    };
+
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+
+    for (0..num_shards) |i| {
+        group.async(io, Worker.run, .{
+            &store,
+            sharded.metadata.hash,
+            @as(u32, @intCast(i)),
+            uris[i],
+            (i % 3) == 0,
+            &errors[i],
+        });
+    }
+    try group.await(io);
+
+    for (errors) |maybe_err| {
+        if (maybe_err) |err| return err;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const record = (try store.get_file_shards(arena.allocator(), sharded.metadata.hash, true)).?;
+    try std.testing.expectEqual(@as(usize, num_shards), record.shards.len);
+    for (record.shards, 0..) |entry, i| {
+        try std.testing.expectEqual(@as(u32, @intCast(i)), entry.idx);
+        try std.testing.expectEqualStrings(uris[i], entry.uri);
+        try std.testing.expectEqual((i % 3) == 0, entry.remote_queue);
     }
 }

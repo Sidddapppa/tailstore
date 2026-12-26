@@ -8,7 +8,7 @@ pub fn main(init: std.process.Init) !void {
     var ts_node = try tailscale.Node.init(tailscale.Config{
         .hostname = "dev1"
     });
-    defer ts_node.deinit();
+    defer ts_node.disconnect() catch {};
 
     if (try ts_node.connect(init.io, init.gpa)) |url| {
         defer init.gpa.free(url);
