@@ -6,3 +6,15 @@
 {"timestamp":"2026-12-25T23:39:14.479669358-06:00","action":"edit","task_id":1,"detail":"Reuse OS Tailscale connection with libtailscale fallback"}
 {"timestamp":"2026-12-25T23:42:37.129125404-06:00","action":"create","task_id":5,"detail":"Simulated integration tests with local tailnet and tc netem"}
 {"timestamp":"2026-12-25T23:55:32.341931694-06:00","action":"delete","task_id":1,"detail":"Reuse OS Tailscale connection with libtailscale fallback"}
+{"timestamp":"2026-12-26T00:19:31.670854245-06:00","action":"move","task_id":5,"detail":"backlog -\u003e in-progress"}
+{"timestamp":"2026-12-26T00:30:27.506397634-06:00","action":"create","task_id":6,"detail":"Async per-shard file upload and peer status discovery"}
+{"timestamp":"2026-12-26T00:37:17.697615707-06:00","action":"move","task_id":6,"detail":"in-progress -\u003e review"}
+{"timestamp":"2026-12-26T00:37:17.697909434-06:00","action":"handoff","task_id":6,"detail":"Async per-shard file upload and peer status discovery"}
+{"timestamp":"2026-12-26T00:37:17.697997443-06:00","action":"release","task_id":6,"detail":"Async per-shard file upload and peer status discovery"}
+{"timestamp":"2026-12-26T00:40:57.370759269-06:00","action":"move","task_id":5,"detail":"in-progress -\u003e review"}
+{"timestamp":"2026-12-26T00:40:57.370896478-06:00","action":"handoff","task_id":5,"detail":"Simulated integration tests with local tailnet and tc netem"}
+{"timestamp":"2026-12-26T00:40:57.370972187-06:00","action":"release","task_id":5,"detail":"Simulated integration tests with local tailnet and tc netem"}
+{"timestamp":"2026-12-26T13:37:10.239138825-06:00","action":"create","task_id":7,"detail":"Refactor storage architecture: centralize file I/O, consolidate structs, and rename shard_split"}
+{"timestamp":"2026-12-26T13:37:46.550050025-06:00","action":"edit","task_id":7,"detail":"Centralize file writing"}
+{"timestamp":"2026-12-26T13:37:46.56542122-06:00","action":"create","task_id":8,"detail":"Minimize and centralize structs across modules"}
+{"timestamp":"2026-12-26T13:37:46.581607775-06:00","action":"create","task_id":9,"detail":"Rename the shard_split module"}

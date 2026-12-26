@@ -1,10 +1,11 @@
 ---
 id: 5
 title: Simulated integration tests with local tailnet and tc netem
-status: backlog
+status: review
 priority: medium
 created: 2026-12-25T23:42:37.128402542-06:00
-updated: 2026-12-25T23:42:37.128402542-06:00
+updated: 2026-12-26T00:40:57.369554553-06:00
+started: 2026-12-26T00:19:31.670505348-06:00
 tags:
     - testing
     - networking
@@ -87,3 +88,6 @@ Implement a standalone Linux benchmark script (e.g. scripts/bench-netem.sh) requ
   - Full embedded libtailscale userspace overhead (Zig -> Unix socketpair -> 64KB Go io.CopyBuffer -> gVisor netstack -> wireguard-go).
   - Relative A/B tuning: sequential vs. concurrent upload_shard, min_shard_size (currently 16KB) round-trip overhead on high-RTT links, HTTP keep-alive/connection reuse vs. dial-per-shard under packet loss, and slow-peer tail latency.
 - Known non-realistic factors to keep in mind: shared host CPU/L3 cache/NVMe contention across all simulated nodes, and desktop AVX2/AVX-512 vs. ARM/mobile SIMD.
+
+[[2026-12-26]] Sat 00:40
+Implemented Story #5 in worktree .worktrees/e2e-integration-test (branch e2e-integration-test): standalone Go testcontrol helper (tools/testcontrol/main.go), tailscale control_url/auth_key + Transport/Listener/Conn wrappers, peer HTTP server (src/net/server.zig) + Client struct refactor with concurrent shard download & reconstruction (src/net/client.zig), multi-process decentralized_nas serve CLI (src/main.zig), Tier 1 multi-process E2E suite (zig build test-e2e, 3/3 passed in 10s), and Tier 2 netem benchmark script (scripts/bench-netem.sh, dry-run validated). All unit tests (zig build test) and E2E tests (zig build test-e2e) pass.
