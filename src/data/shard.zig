@@ -62,7 +62,7 @@ pub const FileMetadata = struct {
 
 pub const ShardInfo = struct {
     file_hash: [HASH_LENGTH]u8,
-    idx: usize,
+    idx: u32,
     uri: []const u8 = "",
     data: []const u8 = &.{},
     remote_queue: bool = false,
@@ -71,10 +71,9 @@ pub const ShardInfo = struct {
 
     /// Serializes `{ file_hash, idx, data }` into `[32-byte file_hash][4-byte LE idx][raw data bytes]`.
     pub fn to_bytes(self: ShardInfo, alloc: std.mem.Allocator) ![]u8 {
-        const idx_u32 = std.math.cast(u32, self.idx) orelse return ShardError.InvalidShardIndex;
         const buf = try alloc.alloc(u8, HEADER_SIZE + self.data.len);
         @memcpy(buf[0..HASH_LENGTH], &self.file_hash);
-        std.mem.writeInt(u32, buf[HASH_LENGTH..HEADER_SIZE], idx_u32, .little);
+        std.mem.writeInt(u32, buf[HASH_LENGTH..HEADER_SIZE], self.idx, .little);
         @memcpy(buf[HEADER_SIZE..], self.data);
         return buf;
     }
@@ -1273,7 +1272,7 @@ test "ShardInfo.to_bytes and from_bytes round-trip binary and empty payloads" {
 
     const decoded = try ShardInfo.from_bytes(encoded);
     try std.testing.expectEqualSlices(u8, &hash, &decoded.file_hash);
-    try std.testing.expectEqual(@as(usize, 13), decoded.idx);
+    try std.testing.expectEqual(@as(u32, 13), decoded.idx);
     try std.testing.expectEqualSlices(u8, &payload, decoded.data);
     try std.testing.expectEqualStrings("", decoded.uri);
     try std.testing.expectEqual(false, decoded.remote_queue);
@@ -1283,7 +1282,7 @@ test "ShardInfo.to_bytes and from_bytes round-trip binary and empty payloads" {
     const encoded_empty = try empty.to_bytes(alloc);
     defer alloc.free(encoded_empty);
     const decoded_empty = try ShardInfo.from_bytes(encoded_empty);
-    try std.testing.expectEqual(@as(usize, 0), decoded_empty.idx);
+    try std.testing.expectEqual(@as(u32, 0), decoded_empty.idx);
     try std.testing.expectEqual(@as(usize, 0), decoded_empty.data.len);
 
     // Truncated bytes fail with InvalidShardPayload.
