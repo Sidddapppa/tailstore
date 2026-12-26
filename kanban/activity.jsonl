@@ -3,3 +3,6 @@
 {"timestamp":"2026-12-24T13:27:44.437335943-06:00","action":"delete","task_id":2,"detail":"hello"}
 {"timestamp":"2026-12-24T18:12:32.707797707-06:00","action":"create","task_id":3,"detail":"iOS Camera Roll offload, batch delete, and restore via PhotoKit"}
 {"timestamp":"2026-12-25T17:52:02.399048223-06:00","action":"create","task_id":4,"detail":"Node rebalancing and shard eviction"}
+{"timestamp":"2026-12-25T23:39:14.479669358-06:00","action":"edit","task_id":1,"detail":"Reuse OS Tailscale connection with libtailscale fallback"}
+{"timestamp":"2026-12-25T23:42:37.129125404-06:00","action":"create","task_id":5,"detail":"Simulated integration tests with local tailnet and tc netem"}
+{"timestamp":"2026-12-25T23:55:32.341931694-06:00","action":"delete","task_id":1,"detail":"Reuse OS Tailscale connection with libtailscale fallback"}

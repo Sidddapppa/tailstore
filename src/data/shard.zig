@@ -8,6 +8,8 @@ pub const ShardError = error{
     InvalidShardCount,
     InsufficientShards,
     InvalidShardSize,
+    InvalidShardIndex,
+    InvalidShardPayload,
     UnexpectedEof,
     HashMismatch,
     LeopardContextFailed,
@@ -50,12 +52,45 @@ const ScratchBuffer = struct {
 };
 
 pub const FileMetadata = struct {
-    file_uri: std.Uri,
+    file_uri: []const u8,
     key: [KEY_LENGTH]u8,
     hash: [HASH_LENGTH]u8,
     original_size: u64,
     shard_size: u64,
     shard_counts: ShardCounts,
+};
+
+pub const ShardInfo = struct {
+    file_hash: [HASH_LENGTH]u8,
+    idx: usize,
+    uri: []const u8 = "",
+    data: []const u8 = &.{},
+    remote_queue: bool = false,
+
+    pub const HEADER_SIZE = HASH_LENGTH + @sizeOf(u32);
+
+    /// Serializes `{ file_hash, idx, data }` into `[32-byte file_hash][4-byte LE idx][raw data bytes]`.
+    pub fn to_bytes(self: ShardInfo, alloc: std.mem.Allocator) ![]u8 {
+        const idx_u32 = std.math.cast(u32, self.idx) orelse return ShardError.InvalidShardIndex;
+        const buf = try alloc.alloc(u8, HEADER_SIZE + self.data.len);
+        @memcpy(buf[0..HASH_LENGTH], &self.file_hash);
+        std.mem.writeInt(u32, buf[HASH_LENGTH..HEADER_SIZE], idx_u32, .little);
+        @memcpy(buf[HEADER_SIZE..], self.data);
+        return buf;
+    }
+
+    /// Deserializes a wire payload created by `to_bytes`. Returned `data` borrows from `bytes`.
+    pub fn from_bytes(bytes: []const u8) ShardError!ShardInfo {
+        if (bytes.len < HEADER_SIZE) return ShardError.InvalidShardPayload;
+        var file_hash: [HASH_LENGTH]u8 = undefined;
+        @memcpy(&file_hash, bytes[0..HASH_LENGTH]);
+        const idx = std.mem.readInt(u32, bytes[HASH_LENGTH..HEADER_SIZE], .little);
+        return .{
+            .file_hash = file_hash,
+            .idx = idx,
+            .data = bytes[HEADER_SIZE..],
+        };
+    }
 };
 
 pub const ShardCounts = struct {
@@ -120,10 +155,7 @@ pub const ShardedFile = struct {
 
         return .{
             .metadata = .{
-                .file_uri = .{
-                    .scheme = "file",
-                    .path = .{ .raw = try alloc.dupe(u8, file_path) },
-                },
+                .file_uri = try alloc.dupe(u8, file_path),
                 .key = key,
                 .hash = hash,
                 .original_size = file_size,
@@ -140,9 +172,7 @@ pub const ShardedFile = struct {
     pub fn deinit(self: *ShardedFile, alloc: std.mem.Allocator) void {
         alloc.free(self.data.shards);
         alloc.free(self.data.storage);
-        switch (self.metadata.file_uri.path) {
-            .raw, .percent_encoded => |p| alloc.free(p),
-        }
+        alloc.free(self.metadata.file_uri);
         self.* = undefined;
     }
 
@@ -510,8 +540,7 @@ test "shard file, verify keyed hash, and recover from dropped data and parity sh
     var sharded = try shard_bytes_for_test(io, alloc, payload, shard_counts);
     defer sharded.deinit(alloc);
 
-    try std.testing.expectEqualStrings("file", sharded.metadata.file_uri.scheme);
-    try std.testing.expect(std.mem.endsWith(u8, sharded.metadata.file_uri.path.raw, "payload.bin"));
+    try std.testing.expect(std.mem.endsWith(u8, sharded.metadata.file_uri, "payload.bin"));
     try std.testing.expectEqual(@as(u64, payload.len), sharded.metadata.original_size);
     try std.testing.expectEqual(@as(usize, 8), sharded.data.shards.len);
     try std.testing.expectEqual(@as(usize, 5), sharded.data_shards().len);
@@ -1059,8 +1088,7 @@ test "exact shard-size alignment with zero padding" {
     defer sharded.deinit(alloc);
 
     try std.testing.expectEqual(@as(u64, 4), sharded.metadata.shard_size);
-    try std.testing.expectEqualStrings("file", sharded.metadata.file_uri.scheme);
-    try std.testing.expect(std.mem.endsWith(u8, sharded.metadata.file_uri.path.raw, "payload.bin"));
+    try std.testing.expect(std.mem.endsWith(u8, sharded.metadata.file_uri, "payload.bin"));
     try std.testing.expectEqual(@as(u64, payload.len), sharded.metadata.original_size);
 
     var data_received: [4]?[]const u8 = undefined;
@@ -1224,4 +1252,40 @@ test "allocation failure resilience in ShardedFile.init and reconstruct" {
             payload,
         },
     );
+}
+
+test "ShardInfo.to_bytes and from_bytes round-trip binary and empty payloads" {
+    const alloc = std.testing.allocator;
+
+    var hash: [HASH_LENGTH]u8 = undefined;
+    for (&hash, 0..) |*b, i| b.* = @truncate(i *% 7 +% 3);
+
+    const payload = [_]u8{ 0x00, 0xff, 0xde, 0xad, 0xbe, 0xef, 0x42 };
+    const original = ShardInfo{
+        .file_hash = hash,
+        .idx = 13,
+        .data = &payload,
+    };
+
+    const encoded = try original.to_bytes(alloc);
+    defer alloc.free(encoded);
+    try std.testing.expectEqual(ShardInfo.HEADER_SIZE + payload.len, encoded.len);
+
+    const decoded = try ShardInfo.from_bytes(encoded);
+    try std.testing.expectEqualSlices(u8, &hash, &decoded.file_hash);
+    try std.testing.expectEqual(@as(usize, 13), decoded.idx);
+    try std.testing.expectEqualSlices(u8, &payload, decoded.data);
+    try std.testing.expectEqualStrings("", decoded.uri);
+    try std.testing.expectEqual(false, decoded.remote_queue);
+
+    // Empty shard data round-trips cleanly.
+    const empty = ShardInfo{ .file_hash = hash, .idx = 0, .data = &.{} };
+    const encoded_empty = try empty.to_bytes(alloc);
+    defer alloc.free(encoded_empty);
+    const decoded_empty = try ShardInfo.from_bytes(encoded_empty);
+    try std.testing.expectEqual(@as(usize, 0), decoded_empty.idx);
+    try std.testing.expectEqual(@as(usize, 0), decoded_empty.data.len);
+
+    // Truncated bytes fail with InvalidShardPayload.
+    try std.testing.expectError(ShardError.InvalidShardPayload, ShardInfo.from_bytes(encoded[0 .. ShardInfo.HEADER_SIZE - 1]));
 }

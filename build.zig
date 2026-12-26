@@ -135,9 +135,32 @@ pub fn build(b: *std.Build) void {
     const run_store_tests = b.addRunArtifact(store_tests);
     run_store_tests.has_side_effects = true;
 
-    const shard_split_tests = b.addTest(.{
+    const root_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "tailscale", .module = tailscale_mod },
+                .{ .name = "leopard2", .module = leopard2_mod },
+                .{ .name = "mvzr", .module = mvzr_dep.module("mvzr") },
+                .{ .name = "sqlite", .module = sqlite_dep.module("sqlite") },
+            },
+        }),
+    });
+    root_tests.root_module.linkLibrary(leopard_lib);
+    root_tests.root_module.addLibraryPath(libtailscale_so.dirname());
+    root_tests.root_module.addRPath(libtailscale_so.dirname());
+    root_tests.root_module.linkSystemLibrary("tailscale", .{});
+    root_tests.root_module.link_libc = true;
+    root_tests.step.dependOn(&go_build.step);
+
+    const run_root_tests = b.addRunArtifact(root_tests);
+    run_root_tests.has_side_effects = true;
+
+    const shard_split_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/data/shard_split.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{
@@ -154,8 +177,60 @@ pub fn build(b: *std.Build) void {
     const shard_split_test_step = b.step("test-shard-split", "Run shard_split unit tests");
     shard_split_test_step.dependOn(&run_shard_split_tests.step);
 
+    const tailscale_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/net/tailscale.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "tailscale", .module = tailscale_mod },
+                .{ .name = "mvzr", .module = mvzr_dep.module("mvzr") },
+            },
+        }),
+    });
+    tailscale_tests.root_module.addLibraryPath(libtailscale_so.dirname());
+    tailscale_tests.root_module.addRPath(libtailscale_so.dirname());
+    tailscale_tests.root_module.linkSystemLibrary("tailscale", .{});
+    tailscale_tests.root_module.link_libc = true;
+    tailscale_tests.step.dependOn(&go_build.step);
+
+    const run_tailscale_tests = b.addRunArtifact(tailscale_tests);
+    run_tailscale_tests.has_side_effects = true;
+
+    const tailscale_test_step = b.step("test-tailscale", "Run tailscale unit tests");
+    tailscale_test_step.dependOn(&run_tailscale_tests.step);
+
+    const client_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "tailscale", .module = tailscale_mod },
+                .{ .name = "leopard2", .module = leopard2_mod },
+                .{ .name = "mvzr", .module = mvzr_dep.module("mvzr") },
+                .{ .name = "sqlite", .module = sqlite_dep.module("sqlite") },
+            },
+        }),
+        .filters = &.{"client:"},
+    });
+    client_tests.root_module.linkLibrary(leopard_lib);
+    client_tests.root_module.addLibraryPath(libtailscale_so.dirname());
+    client_tests.root_module.addRPath(libtailscale_so.dirname());
+    client_tests.root_module.linkSystemLibrary("tailscale", .{});
+    client_tests.root_module.link_libc = true;
+    client_tests.step.dependOn(&go_build.step);
+
+    const run_client_tests = b.addRunArtifact(client_tests);
+    run_client_tests.has_side_effects = true;
+
+    const client_test_step = b.step("test-client", "Run client unit tests");
+    client_test_step.dependOn(&run_client_tests.step);
+
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_shard_tests.step);
     test_step.dependOn(&run_store_tests.step);
     test_step.dependOn(&run_shard_split_tests.step);
+    test_step.dependOn(&run_root_tests.step);
+    test_step.dependOn(&run_tailscale_tests.step);
 }

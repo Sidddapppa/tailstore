@@ -173,20 +173,28 @@ pub const Node = struct {
         return std.mem.sliceTo(buf, 0);
     }
 
-    pub fn find_peers(self: *const Node, alloc: std.mem.Allocator) []std.Uri {
-        const status = self.get_status(alloc);
+    pub fn find_peers(self: *const Node, alloc: std.mem.Allocator) ![][]const u8 {
+        const status = try self.get_status(alloc);
         defer status.deinit();
 
-        var peer_uris: std.ArrayList(std.Uri) = .empty;
-
-        for (status.value.Peer) |peer| {
-            peer_uris.append(alloc, .{
-                .scheme = "remote",
-                .path = .{ .raw = peer.TailscaleIPs[0] }
-            });
+        var peer_ips: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (peer_ips.items) |ip| alloc.free(ip);
+            peer_ips.deinit(alloc);
         }
 
-        return peer_uris.toOwnedSlice();
+        if (status.value.Peer) |peers| {
+            for (peers.map.values()) |peer| {
+                const ips = peer.TailscaleIPs orelse continue;
+                if (ips.len == 0) continue;
+
+                const ip = try alloc.dupe(u8, ips[0]);
+                errdefer alloc.free(ip);
+                try peer_ips.append(alloc, ip);
+            }
+        }
+
+        return try peer_ips.toOwnedSlice(alloc);
     }
 
     // Fetches status of tailscale Node
@@ -227,4 +235,95 @@ fn get_err_msg(sd: ts.tailscale, buf: []u8) []const u8 {
         return "unknown tailscale error";
     }
     return std.mem.sliceTo(buf, 0);
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "Status JSON parsing handles online, offline, and empty-IP peers" {
+    const alloc = std.testing.allocator;
+    const sample_json =
+        \\{
+        \\  "Version": "1.76.0",
+        \\  "TUN": false,
+        \\  "BackendState": "Running",
+        \\  "HaveNodeKey": true,
+        \\  "AuthURL": "",
+        \\  "TailscaleIPs": ["100.64.0.1"],
+        \\  "Peer": {
+        \\    "nodekey:aaa": {
+        \\      "ID": "1",
+        \\      "HostName": "peer-online",
+        \\      "DNSName": "peer-online.tail.ts.net.",
+        \\      "TailscaleIPs": ["100.64.0.2", "fd7a:115c:a1e0::2"],
+        \\      "Online": true
+        \\    },
+        \\    "nodekey:bbb": {
+        \\      "ID": "2",
+        \\      "HostName": "peer-offline",
+        \\      "DNSName": "peer-offline.tail.ts.net.",
+        \\      "TailscaleIPs": ["100.64.0.3"],
+        \\      "Online": false
+        \\    },
+        \\    "nodekey:ccc": {
+        \\      "ID": "3",
+        \\      "HostName": "peer-no-ip",
+        \\      "DNSName": "peer-no-ip.tail.ts.net.",
+        \\      "TailscaleIPs": [],
+        \\      "Online": true
+        \\    }
+        \\  }
+        \\}
+    ;
+
+    const parsed = try std.json.parseFromSlice(Status, alloc, sample_json, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    });
+    defer parsed.deinit();
+
+    try std.testing.expectEqualStrings("Running", parsed.value.BackendState);
+    const peers = parsed.value.Peer.?;
+    try std.testing.expectEqual(@as(usize, 3), peers.map.count());
+
+    const online_peer = peers.map.get("nodekey:aaa").?;
+    try std.testing.expect(online_peer.Online);
+    try std.testing.expectEqualStrings("100.64.0.2", online_peer.TailscaleIPs.?[0]);
+
+    const offline_peer = peers.map.get("nodekey:bbb").?;
+    try std.testing.expect(!offline_peer.Online);
+    try std.testing.expectEqualStrings("100.64.0.3", offline_peer.TailscaleIPs.?[0]);
+
+    const no_ip_peer = peers.map.get("nodekey:ccc").?;
+    try std.testing.expectEqual(@as(usize, 0), no_ip_peer.TailscaleIPs.?.len);
+}
+
+test "Node.find_peers compiles and handles an unconnected node without leaking" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, dir_buf[0..std.fs.max_path_bytes]);
+    dir_buf[dir_len] = 0;
+    const state_dir: [:0]const u8 = dir_buf[0..dir_len :0];
+
+    var node = try Node.init(.{
+        .hostname = "tailstore-test",
+        .state_dir = state_dir,
+    });
+    defer node.deinit();
+
+    if (node.find_peers(alloc)) |peers| {
+        defer {
+            for (peers) |ip| alloc.free(ip);
+            alloc.free(peers);
+        }
+        try std.testing.expectEqual(@as(usize, 0), peers.len);
+    } else |err| {
+        try std.testing.expectEqual(TailscaleError.StatusUnavailable, err);
+    }
 }

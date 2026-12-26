@@ -1,5 +1,7 @@
-pub const shard_split = @import("net/shard_split.zig");
+pub const config = @import("config.zig");
+pub const client = @import("net/client.zig");
 
 test {
-    _ = shard_split;
+    _ = config;
+    _ = client;
 }

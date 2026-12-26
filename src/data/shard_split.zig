@@ -1,5 +1,5 @@
 const std = @import("std");
-const ShardCounts = @import("../data/shard.zig").ShardCounts;
+const ShardCounts = @import("shard.zig").ShardCounts;
 
 pub const Availability = enum {
     high,
