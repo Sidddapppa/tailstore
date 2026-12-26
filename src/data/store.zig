@@ -91,8 +91,13 @@ pub const ShardStore = struct {
 
         try db.exec("PRAGMA foreign_keys = ON;", .{}, .{});
         try db.exec("PRAGMA synchronous = NORMAL;", .{}, .{});
+        // busy_timeout and journal_mode return a result row so use prepare + one.
+        {
+            var busy_stmt = try db.prepare("PRAGMA busy_timeout = 5000;");
+            defer busy_stmt.deinit();
+            _ = try busy_stmt.one(void, .{}, .{});
+        }
 
-        // journal_mode returns a result so can't just use db.exec for it
         var wal_stmt = try db.prepare("PRAGMA journal_mode = WAL;");
         defer wal_stmt.deinit();
         _ = try wal_stmt.one(void, .{}, .{});
@@ -280,6 +285,43 @@ pub const ShardStore = struct {
             .metadata = metadata,
             .shards = try shards.toOwnedSlice(alloc),
         };
+    }
+
+    pub fn get_shard_uri(
+        self: *ShardStore,
+        alloc: std.mem.Allocator,
+        file_hash: [shard.HASH_LENGTH]u8,
+        idx: usize,
+    ) !?[]u8 {
+        var stmt = try self.db.prepare(
+            \\SELECT uri
+            \\FROM shards
+            \\WHERE file_hash = ? AND idx = ?;
+        );
+        defer stmt.deinit();
+
+        const uri = (try stmt.oneAlloc(
+            []const u8,
+            alloc,
+            .{},
+            .{ sqlite.Blob{ .data = &file_hash }, idx },
+        )) orelse return null;
+        return @constCast(uri);
+    }
+
+    /// Computes total bytes currently stored on disk inside `shards_dpath`.
+    pub fn used_bytes(self: *const ShardStore, io: std.Io) u64 {
+        var dir = std.Io.Dir.openDirAbsolute(io, self.shards_dpath, .{ .iterate = true }) catch return 0;
+        defer dir.close(io);
+
+        var total: u64 = 0;
+        var it = dir.iterate();
+        while (it.next(io) catch null) |entry| {
+            if (entry.kind != .file) continue;
+            const st = dir.statFile(io, entry.name, .{}) catch continue;
+            total +|= st.size;
+        }
+        return total;
     }
 
     pub fn delete_file(self: *ShardStore, hash: [shard.HASH_LENGTH]u8) !void {
