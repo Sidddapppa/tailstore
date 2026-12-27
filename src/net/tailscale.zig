@@ -19,6 +19,14 @@ pub const TailscaleError = error{
     DisconnectFailed,
 };
 
+const PeerStatus = struct {
+    ID: []const u8,
+    HostName: []const u8,
+    DNSName: []const u8,
+    TailscaleIPs: ?[]const []const u8 = &.{},
+    Online: bool = false,
+};
+
 // JSON-mapped struct from tailscale_status_json
 pub const Status = struct {
     Version: []const u8,
@@ -27,22 +35,10 @@ pub const Status = struct {
     HaveNodeKey: ?bool = null,
     AuthURL: []const u8,
     TailscaleIPs: ?[]const []const u8 = &.{},
-    Self: ?struct {
-        ID: []const u8,
-        HostName: []const u8,
-        DNSName: []const u8,
-        TailscaleIPs: ?[]const []const u8 = &.{},
-        Online: bool = false,
-    } = null,
+    Self: ?PeerStatus = null,
     ExitNodeStatus: ?std.json.Value = null,
     ClientVersion: ?std.json.Value = null,
-    Peer: ?std.json.ArrayHashMap(struct {
-        ID: []const u8,
-        HostName: []const u8,
-        DNSName: []const u8,
-        TailscaleIPs: ?[]const []const u8 = &.{},
-        Online: bool = false,
-    }) = .{},
+    Peer: ?std.json.ArrayHashMap(PeerStatus) = .{},
     User: ?std.json.ArrayHashMap(struct {
         ID: i64,
         LoginName: []const u8,
@@ -234,28 +230,21 @@ pub const Node = struct {
                 return TailscaleError.SetConfigFailed;
             }
             return .{ .sd = sd };
-        }
+        } else {
+            var fds: [2]std.posix.fd_t = undefined;
+            if (std.posix.errno(std.posix.system.pipe(&fds)) != .SUCCESS) {
+                return TailscaleError.SetConfigFailed;
+            }
+            if (ts.tailscale_set_logfd(sd, fds[1]) != 0) {
+                std.Io.Threaded.closeFd(fds[0]);
+                std.Io.Threaded.closeFd(fds[1]);
+                return TailscaleError.SetConfigFailed;
+            }
 
-        var fds: [2]std.posix.fd_t = undefined;
-        if (std.posix.errno(std.posix.system.pipe(&fds)) != .SUCCESS) {
-            return TailscaleError.SetConfigFailed;
-        }
-        if (ts.tailscale_set_logfd(sd, fds[1]) != 0) {
-            std.Io.Threaded.closeFd(fds[0]);
-            std.Io.Threaded.closeFd(fds[1]);
-            return TailscaleError.SetConfigFailed;
-        }
-
-        return .{
-            .sd = sd,
-            .fds = .{ fds[0], fds[1] },
-        };
-    }
-
-    /// Blocks until the embedded Tailscale node is connected and usable (`tailscale_up`).
-    pub fn up(self: *const Node) TailscaleError!void {
-        if (ts.tailscale_up(self.sd) != 0) {
-            return TailscaleError.NotConnected;
+            return .{
+                .sd = sd,
+                .fds = .{ fds[0], fds[1] },
+            };
         }
     }
 
@@ -399,19 +388,13 @@ pub const Node = struct {
         return .{ .fd = fd };
     }
 
-    /// Writes the node's assigned tailnet IP addresses (comma-separated) into `buf`
-    /// and returns the populated slice.
+    /// Writes the node's tailnet IPv4 address into `buf` and returns it.
     pub fn get_ip(self: *const Node, buf: []u8) TailscaleError![]const u8 {
         const rc = ts.tailscale_getips(self.sd, buf.ptr, buf.len);
         if (rc != 0) {
             return TailscaleError.GetIpFailed;
         }
-        return std.mem.sliceTo(buf, 0);
-    }
-
-    /// Writes the node's first (IPv4) tailnet IP into `buf` and returns it.
-    pub fn get_ipv4(self: *const Node, buf: []u8) TailscaleError![]const u8 {
-        const ips = try self.get_ip(buf);
+        const ips = std.mem.sliceTo(buf, 0);
         if (std.mem.indexOfScalar(u8, ips, ',')) |comma| {
             return ips[0..comma];
         }

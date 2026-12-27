@@ -2,24 +2,17 @@ const std = @import("std");
 
 const config_mod = @import("../config.zig");
 const tailscale = @import("tailscale.zig");
-const tools = @import("tools.zig");
+const protocol = @import("protocol.zig");
 const server = @import("server.zig");
 const shard_split = @import("../data/shard_split.zig");
 const store = @import("../data/store.zig");
+const disk = @import("../data/disk.zig");
 const shard = @import("../data/shard.zig");
-
-pub const NodeStatus = tools.NodeStatus;
-pub const DEFAULT_PORT = tools.DEFAULT_PORT;
-pub const HttpResponse = tools.HttpResponse;
-pub const http_request = tools.http_request;
 
 pub const ClientError = error{
     NotInitialized,
-    HttpError,
-    Timeout,
-    InvalidPeerUri,
+    InvalidFilePath,
     FileNotFound,
-    InvalidResponse,
 };
 
 pub const UploadOptions = struct {
@@ -30,6 +23,8 @@ pub const UploadOptions = struct {
     max_concurrent_uploads: usize = 8,
     /// Per-peer timeout for `/status` discovery.
     status_timeout: std.Io.Duration = .fromSeconds(5),
+    /// Per-shard timeout for remote shard uploads (`POST /shards/upload`).
+    upload_timeout: std.Io.Duration = .fromSeconds(30),
 };
 
 pub const UploadResult = struct {
@@ -40,42 +35,43 @@ pub const UploadResult = struct {
     shard_counts: shard.ShardCounts,
 };
 
-pub const Client = struct {
-    ts_node: ?*const tailscale.Node = null,
-    config: ?*const config_mod.Config = null,
-    shard_store: ?*store.ShardStore = null,
-    port: u16 = DEFAULT_PORT,
+pub const DownloadResult = struct {
+    file_path: []u8,
+    size: u64,
 
-    pub fn init(
-        ts_node: *const tailscale.Node,
-        cfg: *const config_mod.Config,
-        shard_store: *store.ShardStore,
-        port: u16,
-    ) Client {
-        return .{
-            .ts_node = ts_node,
-            .config = cfg,
-            .shard_store = shard_store,
-            .port = port,
-        };
+    pub fn deinit(self: *DownloadResult, alloc: std.mem.Allocator) void {
+        alloc.free(self.file_path);
+        self.* = undefined;
     }
+};
+
+pub const Client = struct {
+    ts_node: *const tailscale.Node,
+    config: *const config_mod.Config,
+    shard_store: *const store.ShardStore,
+    shard_disk: *const disk.ShardDisk,
+    port: u16 = protocol.DEFAULT_PORT,
 
     pub fn used_capacity(self: *const Client) u64 {
-        const s = self.shard_store orelse return 0;
-        return s.used_bytes();
+        var store_conn = self.shard_store.get_conn() catch return 0;
+        defer store_conn.deinit();
+        return store_conn.used_bytes();
     }
 
     pub fn upload_file(
-        self: *Client,
+        self: *const Client,
         io: std.Io,
         backing_alloc: std.mem.Allocator,
         file_uri: []const u8,
         opts: UploadOptions,
     ) !UploadResult {
-        const node = self.ts_node orelse return ClientError.NotInitialized;
-        const cfg = self.config orelse return ClientError.NotInitialized;
-        const s = self.shard_store orelse return ClientError.NotInitialized;
-        const trans = node.transport();
+        const node = self.ts_node;
+        const cfg = self.config;
+        const net: NetContext = .{
+            .io = io,
+            .trans = node.transport(),
+            .default_port = self.port,
+        };
 
         var arena = std.heap.ArenaAllocator.init(backing_alloc);
         defer arena.deinit();
@@ -84,12 +80,10 @@ pub const Client = struct {
         const peer_uris = try node.find_peers(alloc);
 
         const remote_nodes = try fetch_peer_statuses(
-            io,
+            net,
             backing_alloc,
             alloc,
-            trans,
             peer_uris,
-            self.port,
             opts,
         );
         const nodes_info = try alloc.alloc(shard_split.NodeInfo, remote_nodes.len + 1);
@@ -123,18 +117,21 @@ pub const Client = struct {
             shard_distribution.shard_size,
         );
 
-        try s.store_file(&sharded_file.metadata);
+        {
+            var store_conn = try self.shard_store.get_conn();
+            defer store_conn.deinit();
+            try store_conn.store_file(&sharded_file.metadata);
+        }
 
         try upload_shards(
-            io,
+            net,
             backing_alloc,
-            trans,
-            s,
+            self.shard_store,
+            self.shard_disk,
             sharded_file.metadata.hash,
             shard_distribution.allocations,
             sharded_file.data_shards(),
             sharded_file.parity_shards(),
-            self.port,
             opts,
         );
 
@@ -148,23 +145,35 @@ pub const Client = struct {
     }
 
     /// Downloads/reads stored shards for `file_hash`, reconstructs the original file
-    /// via Reed-Solomon decoding, verifies the keyed BLAKE3 hash, and returns the bytes.
+    /// via Reed-Solomon decoding, verifies the keyed BLAKE3 hash, and writes the restored
+    /// file to `out_path` if provided, or back to the original `file_path` stored in SQLite.
     pub fn download_file(
-        self: *Client,
+        self: *const Client,
         io: std.Io,
         backing_alloc: std.mem.Allocator,
         file_hash: [shard.HASH_LENGTH]u8,
-    ) ![]u8 {
-        const node = self.ts_node orelse return ClientError.NotInitialized;
-        const s = self.shard_store orelse return ClientError.NotInitialized;
-        const trans = node.transport();
+        out_path: ?[]const u8,
+    ) !DownloadResult {
+        const net: NetContext = .{
+            .io = io,
+            .trans = self.ts_node.transport(),
+            .default_port = self.port,
+        };
 
         var arena = std.heap.ArenaAllocator.init(backing_alloc);
         defer arena.deinit();
         const alloc = arena.allocator();
 
-        const records = (try s.get_file_shards(alloc, file_hash, true)) orelse return ClientError.FileNotFound;
+        const records = blk: {
+            var store_conn = try self.shard_store.get_conn();
+            defer store_conn.deinit();
+            break :blk (try store_conn.get_file_shards(alloc, file_hash, true)) orelse return ClientError.FileNotFound;
+        };
         const meta = records.metadata orelse return ClientError.FileNotFound;
+
+        const dest_path = out_path orelse meta.file_uri;
+        if (!std.fs.path.isAbsolute(dest_path)) return ClientError.InvalidFilePath;
+
         const data_count: usize = meta.shard_counts.data;
         const parity_count: usize = meta.shard_counts.parity;
 
@@ -174,25 +183,34 @@ pub const Client = struct {
         @memset(parity_received, null);
 
         // Snapshot currently online peers so known-offline peers are skipped without dial timeouts.
-        const online_peers = node.find_peers(alloc) catch &[_][]const u8{};
+        const online_peers = self.ts_node.find_peers(alloc) catch &[_][]const u8{};
 
         var fetched_data: usize = 0;
         var fetched_total: usize = 0;
+        const target: ShardTarget = .{
+            .data_received = data_received,
+            .parity_received = parity_received,
+            .fetched_data = &fetched_data,
+            .fetched_total = &fetched_total,
+            .expected_shard_size = meta.shard_size,
+        };
 
         // Pass 1: Read all locally stored shards immediately (no network I/O).
-        var remote_jobs: std.ArrayList(RemoteShardJob) = .empty;
+        var remote_jobs: std.ArrayList(store.ShardLocation) = .empty;
         for (records.shards) |rec| {
             if (rec.idx >= data_count + parity_count) continue;
 
-            if (std.fs.path.isAbsolute(rec.uri)) {
-                const bytes = std.Io.Dir.cwd().readFileAlloc(io, rec.uri, alloc, .limited(tools.MAX_SHARD_BODY)) catch continue;
-                if (bytes.len != meta.shard_size) continue;
-                record_shard_bytes(data_received, parity_received, data_count, rec.idx, bytes, &fetched_data, &fetched_total);
-            } else if (contains_ip(online_peers, rec.uri)) {
-                try remote_jobs.append(alloc, .{
-                    .idx = rec.idx,
-                    .peer_uri = rec.uri,
-                });
+            switch (rec.kind) {
+                .local => {
+                    const bytes = self.shard_disk.read_shard(alloc, rec.uri, protocol.MAX_SHARD_BODY) catch continue;
+                    if (bytes.len != meta.shard_size) continue;
+                    _ = target.record(rec.idx, bytes);
+                },
+                .remote => {
+                    if (contains_ip(online_peers, rec.uri)) {
+                        try remote_jobs.append(alloc, rec);
+                    }
+                },
             }
         }
 
@@ -201,31 +219,65 @@ pub const Client = struct {
         if (fetched_data < data_count and fetched_total < data_count and remote_jobs.items.len > 0) {
             const needed = data_count - fetched_total;
             try fetch_remote_shards(
-                io,
+                net,
                 backing_alloc,
                 alloc,
-                trans,
                 file_hash,
-                meta.shard_size,
-                self.port,
                 remote_jobs.items,
-                data_received,
-                parity_received,
-                data_count,
-                &fetched_data,
-                &fetched_total,
+                target,
                 needed,
                 .fromSeconds(5),
                 .fromMilliseconds(500),
             );
         }
 
-        return try shard.reconstruct(
+        const bytes = try shard.reconstruct(
             backing_alloc,
             data_received,
             parity_received,
             &meta,
         );
+        defer backing_alloc.free(bytes);
+
+        try write_restored_file(io, dest_path, bytes);
+
+        return .{
+            .file_path = try backing_alloc.dupe(u8, dest_path),
+            .size = bytes.len,
+        };
+    }
+
+    pub fn delete_file(
+        self: *const Client,
+        io: std.Io,
+        backing_alloc: std.mem.Allocator,
+        file_hash: [shard.HASH_LENGTH]const u8,
+    ) !DeleteResult {
+        const net: NetContext = .{
+            .io = io,
+            .trans = self.ts_node.transport(),
+            .default_port = self.port,
+        };
+
+        var store_conn = self.shard_store.get_conn();
+        defer store_conn.deinit();
+        
+        const records = try store_conn.get_file_shards(backing_alloc, file_hash, true);
+
+        for (shard) |record.shards| {
+            switch (shard.kind) {
+                .local => {
+                    self.shard_disk.delete_shard(shard.uri);
+                    try store_conn.delete_local_shard(file_hash, shard.uri);
+                },
+                .remote => {
+                    // TODO Send DELETE /shards/{file_hash}/{idx}
+                    try store_conn.delete_remote_shard(file_hash, shard.uri);
+                }
+            }
+        }
+
+        try store_conn.delete_file(file_hash);
     }
 };
 
@@ -261,6 +313,12 @@ fn run_pool(
     try group.await(io);
 }
 
+const NetContext = struct {
+    io: std.Io,
+    trans: tailscale.Transport,
+    default_port: u16 = protocol.DEFAULT_PORT,
+};
+
 const ShardTask = struct {
     shard_idx: u32,
     data: []const u8,
@@ -272,39 +330,36 @@ const PeerShardBatch = struct {
 };
 
 fn fetch_peer_statuses(
-    io: std.Io,
+    net: NetContext,
     backing_alloc: std.mem.Allocator,
     out_alloc: std.mem.Allocator,
-    trans: tailscale.Transport,
     peer_uris: []const []const u8,
-    default_port: u16,
     opts: UploadOptions,
 ) ![]const shard_split.NodeInfo {
     if (peer_uris.len == 0) return &.{};
 
-    const results = try backing_alloc.alloc(?NodeStatus, peer_uris.len);
+    const results = try backing_alloc.alloc(?protocol.NodeStatus, peer_uris.len);
     defer backing_alloc.free(results);
     @memset(results, null);
 
     const StatusCtx = struct {
-        io: std.Io,
+        net: NetContext,
         alloc: std.mem.Allocator,
-        trans: tailscale.Transport,
-        default_port: u16,
         timeout: std.Io.Duration,
         peer_uris: []const []const u8,
-        results: []?NodeStatus,
+        results: []?protocol.NodeStatus,
 
         fn work(ctx: *@This(), idx: usize) std.Io.Cancelable!void {
-            const status = get_status(
-                ctx.io,
-                ctx.alloc,
-                ctx.trans,
-                ctx.timeout,
+            var pc = protocol.PeerConn.init_uri(
+                ctx.net.io,
+                ctx.net.trans,
                 ctx.peer_uris[idx],
-                ctx.default_port,
-            ) catch |err| {
-                if (err == error.Canceled) return error.Canceled;
+                ctx.net.default_port,
+            ) catch return;
+            defer pc.close();
+
+            const status = pc.get_status(ctx.alloc, ctx.timeout) catch |err| {
+                if (@as(anyerror, err) == error.Canceled) return error.Canceled;
                 return;
             };
             ctx.results[idx] = status;
@@ -312,15 +367,13 @@ fn fetch_peer_statuses(
     };
 
     var ctx: StatusCtx = .{
-        .io = io,
+        .net = net,
         .alloc = backing_alloc,
-        .trans = trans,
-        .default_port = default_port,
         .timeout = opts.status_timeout,
         .peer_uris = peer_uris,
         .results = results,
     };
-    try run_pool(io, peer_uris.len, opts.max_concurrent_uploads, &ctx, StatusCtx.work);
+    try run_pool(net.io, peer_uris.len, opts.max_concurrent_uploads, &ctx, StatusCtx.work);
 
     var nodes_info: std.ArrayList(shard_split.NodeInfo) = .empty;
     for (peer_uris, results) |uri, maybe_status| {
@@ -335,78 +388,15 @@ fn fetch_peer_statuses(
     return nodes_info.toOwnedSlice(out_alloc);
 }
 
-pub fn get_status(
-    io: std.Io,
-    alloc: std.mem.Allocator,
-    trans: tailscale.Transport,
-    timeout: std.Io.Duration,
-    peer_uri: []const u8,
-    default_port: u16,
-) anyerror!NodeStatus {
-    const Fetch = struct {
-        fn run(
-            f_io: std.Io,
-            f_alloc: std.mem.Allocator,
-            f_trans: tailscale.Transport,
-            f_peer_uri: []const u8,
-            f_default_port: u16,
-        ) anyerror!NodeStatus {
-            const endpoint = try tools.parse_peer_endpoint(f_peer_uri, f_default_port);
-            var resp = try tools.http_request(f_io, f_alloc, f_trans, endpoint.host, endpoint.port, .GET, "/status", null);
-            defer resp.deinit(f_alloc);
-
-            if (resp.status != .ok) return ClientError.HttpError;
-
-            const parsed = try std.json.parseFromSlice(
-                NodeStatus,
-                f_alloc,
-                resp.body,
-                .{ .ignore_unknown_fields = true },
-            );
-            defer parsed.deinit();
-
-            return parsed.value;
-        }
-    };
-
-    if (timeout.nanoseconds > 0) {
-        const StatusSelect = union(enum) {
-            status: anyerror!NodeStatus,
-            timeout: std.Io.Cancelable!void,
-        };
-
-        var buf: [2]StatusSelect = undefined;
-        var sel = std.Io.Select(StatusSelect).init(io, &buf);
-        defer sel.cancelDiscard();
-
-        if (sel.concurrent(.status, Fetch.run, .{ io, alloc, trans, peer_uri, default_port })) {
-            if (sel.concurrent(.timeout, std.Io.sleep, .{ io, timeout, .awake })) {
-                return switch (try sel.await()) {
-                    .status => |res| res,
-                    .timeout => |res| {
-                        try res;
-                        return ClientError.Timeout;
-                    },
-                };
-            } else |_| {
-                sel.cancelDiscard();
-            }
-        } else |_| {}
-    }
-
-    return Fetch.run(io, alloc, trans, peer_uri, default_port);
-}
-
 fn upload_shards(
-    io: std.Io,
+    net: NetContext,
     backing_alloc: std.mem.Allocator,
-    trans: tailscale.Transport,
-    s: *store.ShardStore,
+    shard_store: *const store.ShardStore,
+    shard_disk: *const disk.ShardDisk,
     file_hash: [shard.HASH_LENGTH]u8,
     allocations: []const shard_split.NodeAllocation,
     data_shards: []const []const u8,
     parity_shards: []const []const u8,
-    default_port: u16,
     opts: UploadOptions,
 ) !void {
     const total_shards = data_shards.len + parity_shards.len;
@@ -426,7 +416,7 @@ fn upload_shards(
     var parity_shard_idx: u32 = 0;
     for (allocations) |allocation| {
         const batch_start = task_idx;
-        for (0..allocation.data_shards) |_| {
+        for (0..allocation.shard_counts.data) |_| {
             tasks[task_idx] = .{
                 .shard_idx = data_shard_idx,
                 .data = data_shards[data_shard_idx],
@@ -435,7 +425,7 @@ fn upload_shards(
             data_shard_idx += 1;
         }
 
-        for (0..allocation.parity_shards) |_| {
+        for (0..allocation.shard_counts.parity) |_| {
             // Pre-sum with data_shards length to get true storage idx
             const shard_idx: u32 = data_shards_len + parity_shard_idx;
             tasks[task_idx] = .{
@@ -459,24 +449,24 @@ fn upload_shards(
     if (active_batches.len == 0) return;
 
     const UploadCtx = struct {
-        io: std.Io,
+        net: NetContext,
         alloc: std.mem.Allocator,
-        trans: tailscale.Transport,
-        default_port: u16,
-        s: *store.ShardStore,
+        shard_store: *const store.ShardStore,
+        shard_disk: *const disk.ShardDisk,
         file_hash: [shard.HASH_LENGTH]u8,
         batches: []const PeerShardBatch,
+        upload_timeout: std.Io.Duration,
         err_code: std.atomic.Value(u16) = .init(0),
 
         fn work(ctx: *@This(), idx: usize) std.Io.Cancelable!void {
             upload_shard_batch(
-                ctx.io,
+                ctx.net,
                 ctx.alloc,
-                ctx.trans,
-                ctx.default_port,
-                ctx.s,
+                ctx.shard_store,
+                ctx.shard_disk,
                 ctx.file_hash,
                 ctx.batches[idx],
+                ctx.upload_timeout,
             ) catch |err| {
                 if (@as(anyerror, err) == error.Canceled) return error.Canceled;
                 _ = ctx.err_code.cmpxchgStrong(0, @intFromError(err), .release, .monotonic);
@@ -485,64 +475,68 @@ fn upload_shards(
     };
 
     var ctx: UploadCtx = .{
-        .io = io,
+        .net = net,
         .alloc = backing_alloc,
-        .trans = trans,
-        .default_port = default_port,
-        .s = s,
+        .shard_store = shard_store,
+        .shard_disk = shard_disk,
         .file_hash = file_hash,
         .batches = active_batches,
+        .upload_timeout = opts.upload_timeout,
     };
-    try run_pool(io, active_batches.len, opts.max_concurrent_uploads, &ctx, UploadCtx.work);
+    try run_pool(net.io, active_batches.len, opts.max_concurrent_uploads, &ctx, UploadCtx.work);
 
     const code = ctx.err_code.load(.acquire);
     if (code != 0) return @errorFromInt(code);
 }
 
 fn upload_shard_batch(
-    io: std.Io,
+    net: NetContext,
     alloc: std.mem.Allocator,
-    trans: tailscale.Transport,
-    default_port: u16,
-    s: *store.ShardStore,
+    shard_store: *const store.ShardStore,
+    shard_disk: *const disk.ShardDisk,
     file_hash: [shard.HASH_LENGTH]u8,
     batch: PeerShardBatch,
+    upload_timeout: std.Io.Duration,
 ) !void {
     // Shards targeting the same peer run sequentially so each peer uses
     // 1 connection and reuses HTTP/1.1 keep-alive without competing streams.
-    var peer_conn: ?tools.PeerConn = switch (batch.target) {
+    var peer_conn: ?protocol.PeerConn = switch (batch.target) {
         .local => null,
-        .remote => |peer_uri| if (tools.parse_peer_endpoint(peer_uri, default_port)) |ep|
-            tools.PeerConn.init(io, trans, ep)
-        else |_|
-            null,
+        .remote => |peer_uri| protocol.PeerConn.init_uri(
+            net.io,
+            net.trans,
+            peer_uri,
+            net.default_port,
+        ) catch null,
     };
     defer if (peer_conn) |*pc| pc.close();
 
+    var store_conn = try shard_store.get_conn();
+    defer store_conn.deinit();
+
     for (batch.shards) |task| {
         const uploaded = if (peer_conn) |*pc| blk: {
-            break :blk pc.upload_shard(file_hash, task.shard_idx, task.data) catch |err| {
+            break :blk pc.upload_shard(file_hash, task.shard_idx, task.data, upload_timeout) catch |err| {
                 if (@as(anyerror, err) == error.Canceled) return error.Canceled;
                 break :blk false;
             };
         } else false;
 
         if (uploaded) {
-            try s.store_remote_shard(file_hash, task.shard_idx, batch.target.remote);
+            try store_conn.store_remote_shard(file_hash, task.shard_idx, batch.target.remote);
         } else {
             // Path handles the local shard that stays on device as well as
             // failed remote shards queued locally for later promotion.
-            const shard_fpath = try write_local_shard(
-                io,
+            const shard_fpath = try shard_disk.write_shard(
                 alloc,
-                s.shards_dpath,
                 file_hash,
                 task.shard_idx,
                 task.data,
             );
             defer alloc.free(shard_fpath);
+            errdefer shard_disk.delete_shard(shard_fpath);
 
-            try s.store_local_shard(
+            try store_conn.store_local_shard(
                 file_hash,
                 task.shard_idx,
                 shard_fpath,
@@ -554,250 +548,145 @@ fn upload_shard_batch(
     }
 }
 
-const RemoteShardJob = struct {
-    idx: u32,
-    peer_uri: []const u8,
-};
-
-fn record_shard_bytes(
+const ShardTarget = struct {
     data_received: []?[]const u8,
     parity_received: []?[]const u8,
-    data_count: usize,
-    idx: u32,
-    bytes: []const u8,
     fetched_data: *usize,
     fetched_total: *usize,
-) void {
-    const idx_usize: usize = @intCast(idx);
-    if (idx_usize < data_count) {
-        if (data_received[idx_usize] == null) {
-            data_received[idx_usize] = bytes;
-            fetched_data.* += 1;
-            fetched_total.* += 1;
+    expected_shard_size: u64,
+
+    fn record(self: *const ShardTarget, idx: u32, bytes: []const u8) bool {
+        const idx_usize: usize = @intCast(idx);
+        if (idx_usize < self.data_received.len) {
+            if (self.data_received[idx_usize] == null) {
+                self.data_received[idx_usize] = bytes;
+                self.fetched_data.* += 1;
+                self.fetched_total.* += 1;
+                return true;
+            }
+        } else {
+            const p_idx = idx_usize - self.data_received.len;
+            if (self.parity_received[p_idx] == null) {
+                self.parity_received[p_idx] = bytes;
+                self.fetched_total.* += 1;
+                return true;
+            }
         }
-    } else {
-        const p_idx = idx_usize - data_count;
-        if (parity_received[p_idx] == null) {
-            parity_received[p_idx] = bytes;
-            fetched_total.* += 1;
-        }
+        return false;
     }
+};
+
+fn fetch_one_shard(
+    net: NetContext,
+    alloc: std.mem.Allocator,
+    file_hash: [shard.HASH_LENGTH]u8,
+    expected_size: u64,
+    job: store.ShardLocation,
+    timeout: std.Io.Duration,
+) error{Canceled}!?[]u8 {
+    var conn = protocol.PeerConn.init_uri(net.io, net.trans, job.uri, net.default_port) catch return null;
+    defer conn.close();
+
+    const bytes = conn.download_shard(alloc, file_hash, job.idx, timeout) catch |err| {
+        return if (@as(anyerror, err) == error.Canceled) error.Canceled else null;
+    };
+    if (bytes.len != expected_size) {
+        alloc.free(bytes);
+        return null;
+    }
+    return bytes;
 }
 
-const DownloadItem = struct {
-    result_slot: usize,
-    shard_idx: u32,
-};
-
-const PeerDownloadBatch = struct {
-    peer_uri: []const u8,
-    items: []const DownloadItem,
-};
-
 fn fetch_remote_shards(
-    io: std.Io,
+    net: NetContext,
     backing_alloc: std.mem.Allocator,
     arena_alloc: std.mem.Allocator,
-    trans: tailscale.Transport,
     file_hash: [shard.HASH_LENGTH]u8,
-    expected_shard_size: u64,
-    default_port: u16,
-    jobs: []const RemoteShardJob,
-    data_received: []?[]const u8,
-    parity_received: []?[]const u8,
-    data_count: usize,
-    fetched_data: *usize,
-    fetched_total: *usize,
+    jobs: []const store.ShardLocation,
+    target: ShardTarget,
     needed_remote: usize,
     total_timeout: std.Io.Duration,
     hedge_timeout: std.Io.Duration,
 ) !void {
-    const n = jobs.len;
-    if (n == 0 or needed_remote == 0) return;
+    if (jobs.len == 0 or needed_remote == 0) return;
 
-    const results = try backing_alloc.alloc(?[]u8, n);
-    @memset(results, null);
-    defer {
-        for (results) |maybe_buf| {
-            if (maybe_buf) |buf| backing_alloc.free(buf);
-        }
-        backing_alloc.free(results);
-    }
-
-    // Group remote shard jobs by peer so each peer reuses 1 keep-alive connection.
-    const grouped_items = try arena_alloc.alloc(DownloadItem, n);
-    var batches: std.ArrayList(PeerDownloadBatch) = .empty;
-    const assigned = try arena_alloc.alloc(bool, n);
-    @memset(assigned, false);
-
-    var write_pos: usize = 0;
-    for (jobs, 0..) |job, i| {
-        if (assigned[i]) continue;
-        const start = write_pos;
-        for (jobs[i..], i..) |cand, j| {
-            if (assigned[j]) continue;
-            if (!std.mem.eql(u8, cand.peer_uri, job.peer_uri)) continue;
-            assigned[j] = true;
-            grouped_items[write_pos] = .{
-                .result_slot = j,
-                .shard_idx = cand.idx,
-            };
-            write_pos += 1;
-        }
-        try batches.append(arena_alloc, .{
-            .peer_uri = job.peer_uri,
-            .items = grouped_items[start..write_pos],
-        });
-    }
-
-    const DownloadCtx = struct {
-        io: std.Io,
-        alloc: std.mem.Allocator,
-        trans: tailscale.Transport,
+    const State = struct {
+        net: NetContext,
+        backing_alloc: std.mem.Allocator,
+        arena_alloc: std.mem.Allocator,
         file_hash: [shard.HASH_LENGTH]u8,
-        expected_shard_size: u64,
-        default_port: u16,
-        batches: []const PeerDownloadBatch,
-        results: []?[]u8,
-        needed: usize,
+        target: ShardTarget,
+        deadline_ns: i64,
         mutex: std.Io.Mutex = .init,
         cond: std.Io.Condition = .init,
+        in_flight: usize = 0,
         succeeded: usize = 0,
-        active_batches: usize = 0,
-        active_potential: usize = 0,
 
-        fn work(ctx: *@This(), batch_idx: usize) std.Io.Cancelable!void {
-            const batch = ctx.batches[batch_idx];
-            var remaining_in_batch: usize = batch.items.len;
+        fn work(s: *@This(), job: store.ShardLocation) std.Io.Cancelable!void {
             defer {
-                ctx.mutex.lockUncancelable(ctx.io);
-                ctx.active_batches -= 1;
-                ctx.active_potential -= remaining_in_batch;
-                ctx.cond.signal(ctx.io);
-                ctx.mutex.unlock(ctx.io);
+                s.mutex.lockUncancelable(s.net.io);
+                s.in_flight -= 1;
+                s.cond.signal(s.net.io);
+                s.mutex.unlock(s.net.io);
             }
 
-            const endpoint = tools.parse_peer_endpoint(batch.peer_uri, ctx.default_port) catch return;
-            var peer_conn = tools.PeerConn.init(ctx.io, ctx.trans, endpoint);
-            defer peer_conn.close();
+            const rem = if (s.deadline_ns > 0) s.deadline_ns - std.Io.Timestamp.now(s.net.io, .boot).nanoseconds else 0;
+            if (s.deadline_ns > 0 and rem <= 0) return;
+            const timeout: std.Io.Duration = if (s.deadline_ns > 0) .{ .nanoseconds = rem } else .zero;
 
-            for (batch.items) |item| {
-                ctx.mutex.lockUncancelable(ctx.io);
-                const done = ctx.succeeded >= ctx.needed;
-                ctx.mutex.unlock(ctx.io);
-                if (done) return;
+            const bytes = (try fetch_one_shard(s.net, s.backing_alloc, s.file_hash, s.target.expected_shard_size, job, timeout)) orelse return;
+            defer s.backing_alloc.free(bytes);
 
-                const bytes = peer_conn.download_shard(ctx.alloc, ctx.file_hash, item.shard_idx) catch |err| {
-                    if (@as(anyerror, err) == error.Canceled) return error.Canceled;
-                    if (!peer_conn.is_open()) return;
-                    ctx.mutex.lockUncancelable(ctx.io);
-                    remaining_in_batch -= 1;
-                    ctx.active_potential -= 1;
-                    ctx.cond.signal(ctx.io);
-                    ctx.mutex.unlock(ctx.io);
-                    continue;
-                };
-                if (bytes.len != ctx.expected_shard_size) {
-                    ctx.alloc.free(bytes);
-                    ctx.mutex.lockUncancelable(ctx.io);
-                    remaining_in_batch -= 1;
-                    ctx.active_potential -= 1;
-                    ctx.cond.signal(ctx.io);
-                    ctx.mutex.unlock(ctx.io);
-                    continue;
-                }
-
-                ctx.results[item.result_slot] = bytes;
-                ctx.mutex.lockUncancelable(ctx.io);
-                remaining_in_batch -= 1;
-                ctx.active_potential -= 1;
-                ctx.succeeded += 1;
-                ctx.cond.signal(ctx.io);
-                const reached = ctx.succeeded >= ctx.needed;
-                ctx.mutex.unlock(ctx.io);
-                if (reached) return;
-            }
+            s.mutex.lockUncancelable(s.net.io);
+            defer s.mutex.unlock(s.net.io);
+            const copy = s.arena_alloc.dupe(u8, bytes) catch return;
+            if (s.target.record(job.idx, copy)) s.succeeded += 1;
         }
     };
 
-    var ctx: DownloadCtx = .{
-        .io = io,
-        .alloc = backing_alloc,
-        .trans = trans,
+    const start_ns = std.Io.Timestamp.now(net.io, .boot).nanoseconds;
+    var state: State = .{
+        .net = net,
+        .backing_alloc = backing_alloc,
+        .arena_alloc = arena_alloc,
         .file_hash = file_hash,
-        .expected_shard_size = expected_shard_size,
-        .default_port = default_port,
-        .batches = batches.items,
-        .results = results,
-        .needed = needed_remote,
+        .target = target,
+        .deadline_ns = if (total_timeout.nanoseconds > 0) start_ns + total_timeout.nanoseconds else 0,
     };
 
     var group: std.Io.Group = .init;
-    defer group.cancel(io);
+    defer group.cancel(net.io);
 
-    const start_ts = std.Io.Timestamp.now(io, .boot);
-    var next_batch_idx: usize = 0;
+    state.mutex.lockUncancelable(net.io);
+    defer state.mutex.unlock(net.io);
 
-    // Launch only enough peers to cover `needed_remote`, then lazily add backup peers
-    // when an active peer fails or stalls past `hedge_timeout`.
-    ctx.mutex.lockUncancelable(io);
-    defer ctx.mutex.unlock(io);
-
-    while (true) {
-        if (ctx.succeeded >= needed_remote) break;
-
-        // Top up active peers whenever current in-flight capacity is below `needed_remote`.
-        while (next_batch_idx < batches.items.len and
-            ctx.succeeded + ctx.active_potential < needed_remote)
-        {
-            const b_idx = next_batch_idx;
-            next_batch_idx += 1;
-            ctx.active_batches += 1;
-            ctx.active_potential += batches.items[b_idx].items.len;
-            group.concurrent(io, DownloadCtx.work, .{ &ctx, b_idx }) catch {
-                group.async(io, DownloadCtx.work, .{ &ctx, b_idx });
+    var next_idx: usize = 0;
+    while (state.succeeded < needed_remote) {
+        while (next_idx < jobs.len and state.succeeded + state.in_flight < needed_remote) : (next_idx += 1) {
+            state.in_flight += 1;
+            group.concurrent(net.io, State.work, .{ &state, jobs[next_idx] }) catch {
+                group.async(net.io, State.work, .{ &state, jobs[next_idx] });
             };
         }
 
-        if (ctx.active_batches == 0 and next_batch_idx >= batches.items.len) break;
+        if (state.in_flight == 0 and next_idx >= jobs.len) break;
 
-        const elapsed_ns = start_ts.untilNow(io, .boot).nanoseconds;
-        if (elapsed_ns >= total_timeout.nanoseconds) break;
-        const remaining_ns = total_timeout.nanoseconds - elapsed_ns;
+        const rem_ns = if (state.deadline_ns > 0) state.deadline_ns - std.Io.Timestamp.now(net.io, .boot).nanoseconds else std.math.maxInt(i64);
+        if (rem_ns <= 0) break;
+        const wait_ns = if (next_idx < jobs.len and hedge_timeout.nanoseconds > 0) @min(rem_ns, hedge_timeout.nanoseconds) else rem_ns;
 
-        const wait_ns = if (next_batch_idx < batches.items.len and hedge_timeout.nanoseconds > 0)
-            @min(remaining_ns, hedge_timeout.nanoseconds)
-        else
-            remaining_ns;
-
-        ctx.cond.waitTimeout(io, &ctx.mutex, .{
+        state.cond.waitTimeout(net.io, &state.mutex, .{
             .duration = .{ .raw = .{ .nanoseconds = @intCast(wait_ns) }, .clock = .awake },
         }) catch |err| switch (err) {
-            error.Timeout => {
-                // An active peer stalled; bring in one backup peer if available.
-                if (next_batch_idx < batches.items.len and ctx.succeeded < needed_remote) {
-                    const b_idx = next_batch_idx;
-                    next_batch_idx += 1;
-                    ctx.active_batches += 1;
-                    ctx.active_potential += batches.items[b_idx].items.len;
-                    group.concurrent(io, DownloadCtx.work, .{ &ctx, b_idx }) catch {
-                        group.async(io, DownloadCtx.work, .{ &ctx, b_idx });
-                    };
-                }
+            error.Timeout => if (next_idx < jobs.len and state.succeeded < needed_remote) {
+                state.in_flight += 1;
+                group.concurrent(net.io, State.work, .{ &state, jobs[next_idx] }) catch {
+                    group.async(net.io, State.work, .{ &state, jobs[next_idx] });
+                };
+                next_idx += 1;
             },
             error.Canceled => return error.Canceled,
         };
-    }
-
-    // Unlock before canceling/joining workers since workers lock `ctx.mutex` in their defer.
-    ctx.mutex.unlock(io);
-    group.cancel(io);
-    ctx.mutex.lockUncancelable(io);
-
-    for (results, jobs) |maybe_bytes, job| {
-        const bytes = maybe_bytes orelse continue;
-        const copy = try arena_alloc.dupe(u8, bytes);
-        record_shard_bytes(data_received, parity_received, data_count, job.idx, copy, fetched_data, fetched_total);
     }
 }
 
@@ -808,56 +697,32 @@ fn contains_ip(list: []const []const u8, target: []const u8) bool {
     return false;
 }
 
-pub fn write_local_shard(
-    io: std.Io,
-    alloc: std.mem.Allocator,
-    shards_dpath: []const u8,
-    file_hash: [shard.HASH_LENGTH]u8,
-    shard_idx: u32,
-    data: []const u8,
-) ![]u8 {
-    const fname = try std.fmt.allocPrint(alloc, "{x}_{d}", .{ &file_hash, shard_idx });
-    defer alloc.free(fname);
-
-    const shard_fpath = try std.fs.path.join(alloc, &.{ shards_dpath, fname });
-    errdefer alloc.free(shard_fpath);
-
-    const f = try std.Io.Dir.createFileAbsolute(io, shard_fpath, .{});
-    defer f.close(io);
-    if (data.len > 0) {
-        try f.writePositionalAll(io, data, 0);
+fn write_restored_file(io: std.Io, dest_path: []const u8, bytes: []const u8) !void {
+    if (std.fs.path.dirname(dest_path)) |parent| {
+        if (parent.len > 0) {
+            try std.Io.Dir.cwd().createDirPath(io, parent);
+        }
     }
-
-    return shard_fpath;
+    const f = try std.Io.Dir.createFileAbsolute(io, dest_path, .{});
+    defer f.close(io);
+    if (bytes.len > 0) {
+        try f.writePositionalAll(io, bytes, 0);
+    }
 }
 
 // ============================================================================
 // Tests
 // ============================================================================
 
-test "client: public API compiles and rejects uninitialized state" {
-    const io = std.testing.io;
-    const alloc = std.testing.allocator;
-
-    _ = Client.init;
-
-    var c: Client = .{};
-
-    try std.testing.expectError(
-        ClientError.NotInitialized,
-        c.upload_file(io, alloc, "/tmp/nonexistent.bin", .{}),
-    );
-    const dummy_hash: [shard.HASH_LENGTH]u8 = @splat(0x11);
-    try std.testing.expectError(
-        ClientError.NotInitialized,
-        c.download_file(io, alloc, dummy_hash),
-    );
-    try std.testing.expectEqual(@as(u64, 0), c.used_capacity());
+test "client: public API compiles" {
+    _ = Client;
+    _ = Client.upload_file;
+    _ = Client.download_file;
+    _ = Client.used_capacity;
 }
 
-test "client: Client.init borrows externally owned config, tailscale node, and shard store" {
+test "client: Client borrows externally owned config, tailscale node, and shard store" {
     const io = std.testing.io;
-    const alloc = std.testing.allocator;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -877,39 +742,21 @@ test "client: Client.init borrows externally owned config, tailscale node, and s
         .capacity_bytes = 1048576,
     };
 
-    var s = try store.ShardStore.init(io, alloc, data_dir);
-    defer s.deinit(alloc);
+    const s = try store.ShardStore.init(io, data_dir);
+    const d = try disk.ShardDisk.init(io, data_dir);
 
-    const c = Client.init(&ts_node, &cfg, &s, DEFAULT_PORT);
-    try std.testing.expectEqual(@as(u64, 1048576), c.config.?.capacity_bytes);
+    const c: Client = .{
+        .ts_node = &ts_node,
+        .config = &cfg,
+        .shard_store = &s,
+        .shard_disk = &d,
+    };
+    try std.testing.expectEqual(@as(u64, 1048576), c.config.capacity_bytes);
     try std.testing.expectEqual(@as(u64, 0), c.used_capacity());
-    try std.testing.expect(c.ts_node.?.sd >= 0);
+    try std.testing.expect(c.ts_node.sd >= 0);
 }
 
-test "client: NodeStatus JSON parsing handles std.Io.Timestamp" {
-    const alloc = std.testing.allocator;
-    const sample_json =
-        \\{
-        \\  "availability": "high",
-        \\  "since_online": { "nanoseconds": 1700000000000000000 },
-        \\  "total_capacity": 1000000,
-        \\  "used_capacity": 250000,
-        \\  "extra_field": true
-        \\}
-    ;
-
-    const parsed = try std.json.parseFromSlice(NodeStatus, alloc, sample_json, .{
-        .ignore_unknown_fields = true,
-    });
-    defer parsed.deinit();
-
-    try std.testing.expectEqual(shard_split.Availability.high, parsed.value.availability);
-    try std.testing.expectEqual(@as(i96, 1700000000000000000), parsed.value.since_online.nanoseconds);
-    try std.testing.expectEqual(@as(u64, 1000000), parsed.value.total_capacity);
-    try std.testing.expectEqual(@as(u64, 250000), parsed.value.used_capacity);
-}
-
-test "client: write_local_shard writes shard bytes to expected path" {
+test "client: download_file restores to original file_path (creating missing parent dirs) and supports out_path override" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
@@ -918,27 +765,89 @@ test "client: write_local_shard writes shard bytes to expected path" {
 
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir_len = try tmp.dir.realPath(io, &dir_buf);
-    const shards_dpath = dir_buf[0..dir_len];
+    const root_dir = dir_buf[0..dir_len];
 
-    const hash: [shard.HASH_LENGTH]u8 = @splat(0xab);
-    const payload = "local shard test payload";
+    try tmp.dir.createDirPath(io, "data");
+    try tmp.dir.createDirPath(io, "nested/sub");
+    const data_dir = try std.fs.path.join(alloc, &.{ root_dir, "data" });
+    defer alloc.free(data_dir);
 
-    const shard_fpath = try write_local_shard(io, alloc, shards_dpath, hash, 3, payload);
-    defer alloc.free(shard_fpath);
+    const orig_path = try std.fs.path.join(alloc, &.{ root_dir, "nested/sub/photo.bin" });
+    defer alloc.free(orig_path);
 
-    const expected_name = try std.fmt.allocPrint(alloc, "{x}_3", .{&hash});
-    defer alloc.free(expected_name);
-    try std.testing.expect(std.mem.endsWith(u8, shard_fpath, expected_name));
+    const payload = "original file bytes to be offloaded and restored to original path!";
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, orig_path, .{});
+        defer f.close(io);
+        try f.writePositionalAll(io, payload, 0);
+    }
 
-    const f = try std.Io.Dir.openFileAbsolute(io, shard_fpath, .{});
-    defer f.close(io);
-    var read_buf: [payload.len]u8 = undefined;
-    const n = try f.readPositionalAll(io, &read_buf, 0);
-    try std.testing.expectEqual(payload.len, n);
-    try std.testing.expectEqualSlices(u8, payload, &read_buf);
+    const shard_counts: shard.ShardCounts = .{ .data = 3, .parity = 2 };
+    const shard_size: u64 = std.math.divCeil(u64, payload.len, shard_counts.data) catch 1;
+    var sharded = try shard.ShardedFile.init(io, alloc, orig_path, shard_counts, shard_size);
+    defer sharded.deinit(alloc);
+
+    const s = try store.ShardStore.init(io, data_dir);
+    const d = try disk.ShardDisk.init(io, data_dir);
+    {
+        var store_conn = try s.get_conn();
+        defer store_conn.deinit();
+        try store_conn.store_file(&sharded.metadata);
+
+        for (sharded.data.shards, 0..) |shard_bytes, idx| {
+            const spath = try d.write_shard(alloc, sharded.metadata.hash, @intCast(idx), shard_bytes);
+            defer alloc.free(spath);
+            try store_conn.store_local_shard(sharded.metadata.hash, @intCast(idx), spath, true, false, shard_bytes.len);
+        }
+    }
+
+    // Delete both the original file and its parent directory to simulate offload + dir removal.
+    try std.Io.Dir.deleteFileAbsolute(io, orig_path);
+    try tmp.dir.deleteTree(io, "nested");
+
+    var ts_node = try tailscale.Node.init(.{
+        .hostname = "tailstore-restore-test",
+        .control_url = "http://127.0.0.1:1",
+    });
+    defer ts_node.disconnect() catch {};
+
+    const cfg: config_mod.Config = .{
+        .fault_tolerance = .{ .high = 1, .low = 0 },
+        .availability = .high,
+        .capacity_bytes = 1024 * 1024,
+    };
+    const c: Client = .{
+        .ts_node = &ts_node,
+        .config = &cfg,
+        .shard_store = &s,
+        .shard_disk = &d,
+    };
+
+    // 1. out_path == null restores back to the original file_path stored in SQLite.
+    var restored = try c.download_file(io, alloc, sharded.metadata.hash, null);
+    defer restored.deinit(alloc);
+
+    try std.testing.expectEqualStrings(orig_path, restored.file_path);
+    try std.testing.expectEqual(@as(u64, payload.len), restored.size);
+
+    const disk_bytes = try std.Io.Dir.cwd().readFileAlloc(io, orig_path, alloc, .limited(1024));
+    defer alloc.free(disk_bytes);
+    try std.testing.expectEqualSlices(u8, payload, disk_bytes);
+
+    // 2. Explicit out_path writes to the alternate destination instead.
+    const alt_path = try std.fs.path.join(alloc, &.{ root_dir, "alt/restored.bin" });
+    defer alloc.free(alt_path);
+
+    var alt_restored = try c.download_file(io, alloc, sharded.metadata.hash, alt_path);
+    defer alt_restored.deinit(alloc);
+
+    try std.testing.expectEqualStrings(alt_path, alt_restored.file_path);
+    const alt_bytes = try std.Io.Dir.cwd().readFileAlloc(io, alt_path, alloc, .limited(1024));
+    defer alloc.free(alt_bytes);
+    try std.testing.expectEqualSlices(u8, payload, alt_bytes);
 }
 
-test "client: HTTP transport round-trips /status, /upload_shard, /shard, and 507/500 errors over TCP" {
+test "client: HTTP transport round-trips /status, /shards/upload, /shards, and 507/500 errors over TCP" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
@@ -949,21 +858,21 @@ test "client: HTTP transport round-trips /status, /upload_shard, /shard, and 507
     const dir_len = try tmp.dir.realPath(io, &dir_buf);
     const data_dir = dir_buf[0..dir_len];
 
-    var s = try store.ShardStore.init(io, alloc, data_dir);
-    defer s.deinit(alloc);
+    const s = try store.ShardStore.init(io, data_dir);
+    const d = try disk.ShardDisk.init(io, data_dir);
 
-    var srv = server.Server.init(
-        io,
-        alloc,
-        .{
+    var srv: server.Server = .{
+        .io = io,
+        .alloc = alloc,
+        .config = .{
             .fault_tolerance = .{ .high = 1, .low = 0 },
             .availability = .high,
             .capacity_bytes = 4096,
         },
-        &s,
-        std.Io.Timestamp.now(io, .real),
-        null,
-    );
+        .shard_store = &s,
+        .shard_disk = &d,
+        .since_online = std.Io.Timestamp.now(io, .real),
+    };
 
     const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
     var tcp_server = try addr.listen(io, .{ .reuse_address = true });
@@ -980,29 +889,27 @@ test "client: HTTP transport round-trips /status, /upload_shard, /shard, and 507
         srv_thread.join();
     }
 
-    const trans: tailscale.Transport = .tcp;
+    var peer_conn = protocol.PeerConn.init(io, .tcp, .{ .host = "127.0.0.1", .port = port });
+    defer peer_conn.close();
 
     // 1. Query /status
-    const st0 = try get_status(io, alloc, trans, .zero, "127.0.0.1", port);
+    const st0 = try peer_conn.get_status(alloc, .zero);
     try std.testing.expectEqual(shard_split.Availability.high, st0.availability);
     try std.testing.expectEqual(@as(u64, 4096), st0.total_capacity);
     try std.testing.expectEqual(@as(u64, 0), st0.used_capacity);
 
-    var peer_conn = tools.PeerConn.init(io, trans, .{ .host = "127.0.0.1", .port = port });
-    defer peer_conn.close();
-
-    // 2. Upload a shard
+    // 2. Upload a shard over the same keep-alive connection
     const file_hash: [shard.HASH_LENGTH]u8 = @splat(0x42);
     const payload = "hello peer shard payload!";
-    const ok = try peer_conn.upload_shard(file_hash, 2, payload);
+    const ok = try peer_conn.upload_shard(file_hash, 2, payload, .zero);
     try std.testing.expect(ok);
 
     // 3. Verify used_capacity updated on /status (from local_shards DB sum)
-    const st1 = try get_status(io, alloc, trans, .zero, "127.0.0.1", port);
+    const st1 = try peer_conn.get_status(alloc, .zero);
     try std.testing.expectEqual(@as(u64, payload.len), st1.used_capacity);
 
     // 4. Download the shard back over the same keep-alive connection
-    const downloaded = try peer_conn.download_shard(alloc, file_hash, 2);
+    const downloaded = try peer_conn.download_shard(alloc, file_hash, 2, .zero);
     defer alloc.free(downloaded);
     try std.testing.expectEqualSlices(u8, payload, downloaded);
 
@@ -1010,20 +917,14 @@ test "client: HTTP transport round-trips /status, /upload_shard, /shard, and 507
     const too_big = try alloc.alloc(u8, 5000);
     defer alloc.free(too_big);
     @memset(too_big, 0xaa);
-    const ok_big = try peer_conn.upload_shard(file_hash, 3, too_big);
+    const ok_big = try peer_conn.upload_shard(file_hash, 3, too_big, .zero);
     try std.testing.expect(!ok_big);
 
     // 6. Fault-injected 500 -> upload_shard returns false
     srv.fail_upload_status = .internal_server_error;
-    const ok_500 = try peer_conn.upload_shard(file_hash, 4, "small");
+    const ok_500 = try peer_conn.upload_shard(file_hash, 4, "small", .zero);
     try std.testing.expect(!ok_500);
 }
-
-const ReceivedShard = struct {
-    file_hash: [shard.HASH_LENGTH]u8,
-    idx: u32,
-    data: []u8,
-};
 
 const MockPeerConfig = struct {
     status_body: []const u8 =
@@ -1063,7 +964,7 @@ const MockPeerServer = struct {
     shard_get_count: std.atomic.Value(usize) = .init(0),
 
     mutex: std.Io.Mutex = .init,
-    received: std.ArrayList(ReceivedShard) = .empty,
+    received: std.ArrayList(protocol.ShardPayload) = .empty,
 
     fn start(io: std.Io, alloc: std.mem.Allocator, cfg: MockPeerConfig) !*MockPeerServer {
         const self = try alloc.create(MockPeerServer);
@@ -1146,93 +1047,101 @@ const MockPeerServer = struct {
                 else => return,
             };
 
-            if (std.mem.eql(u8, req.head.target, "/status")) {
-                if (self.cfg.shared_in_flight) |shared| {
-                    const shared_cur = shared.fetchAdd(1, .acq_rel) + 1;
-                    if (self.cfg.shared_peak_in_flight) |shared_peak| {
-                        record_peak(shared_peak, shared_cur);
+            switch (protocol.parse_route(req.head.method, req.head.target)) {
+                .status => {
+                    if (self.cfg.shared_in_flight) |shared| {
+                        const shared_cur = shared.fetchAdd(1, .acq_rel) + 1;
+                        if (self.cfg.shared_peak_in_flight) |shared_peak| {
+                            record_peak(shared_peak, shared_cur);
+                        }
                     }
-                }
-                defer if (self.cfg.shared_in_flight) |shared| {
-                    _ = shared.fetchSub(1, .acq_rel);
-                };
-
-                _ = self.status_count.fetchAdd(1, .monotonic);
-                if (self.cfg.status_delay) |delay| {
-                    try self.io.sleep(delay, .awake);
-                }
-                if (self.cfg.close_on_status) return;
-                req.respond(self.cfg.status_body, .{
-                    .status = self.cfg.status_code,
-                    .keep_alive = req.head.keep_alive and !self.cfg.force_close_keep_alive,
-                }) catch return;
-            } else if (std.mem.startsWith(u8, req.head.target, "/shard/")) {
-                _ = self.shard_get_count.fetchAdd(1, .monotonic);
-                if (self.cfg.shard_delay) |delay| {
-                    try self.io.sleep(delay, .awake);
-                }
-                req.respond(self.cfg.shard_body, .{
-                    .status = self.cfg.shard_status,
-                    .keep_alive = req.head.keep_alive and !self.cfg.force_close_keep_alive,
-                }) catch return;
-            } else if (std.mem.eql(u8, req.head.target, "/upload_shard")) {
-                const attempt = self.upload_attempts.fetchAdd(1, .monotonic);
-                const should_fail = self.cfg.fail_first_n_uploads == 0 or attempt < self.cfg.fail_first_n_uploads;
-                const effective_close = self.cfg.close_on_upload and should_fail;
-                const effective_status = if (should_fail) self.cfg.upload_status else .ok;
-
-                const local_cur = self.active_uploads.fetchAdd(1, .acq_rel) + 1;
-                defer _ = self.active_uploads.fetchSub(1, .acq_rel);
-                record_peak(&self.max_concurrent_uploads, local_cur);
-
-                if (self.cfg.shared_in_flight) |shared| {
-                    const shared_cur = shared.fetchAdd(1, .acq_rel) + 1;
-                    if (self.cfg.shared_peak_in_flight) |shared_peak| {
-                        record_peak(shared_peak, shared_cur);
-                    }
-                }
-                defer if (self.cfg.shared_in_flight) |shared| {
-                    _ = shared.fetchSub(1, .acq_rel);
-                };
-
-                var body_buf: [4096]u8 = undefined;
-                const body_reader = req.readerExpectNone(&body_buf);
-                var body_out: std.Io.Writer.Allocating = .init(self.alloc);
-                defer body_out.deinit();
-                _ = body_reader.streamRemaining(&body_out.writer) catch return;
-
-                if (self.cfg.upload_delay) |delay| {
-                    try self.io.sleep(delay, .awake);
-                }
-
-                if (effective_close) return;
-
-                if (effective_status == .ok) {
-                    const parsed = shard.ShardInfo.from_bytes(body_out.written()) catch {
-                        req.respond("bad payload", .{ .status = .bad_request }) catch return;
-                        continue;
+                    defer if (self.cfg.shared_in_flight) |shared| {
+                        _ = shared.fetchSub(1, .acq_rel);
                     };
-                    const duped_data = self.alloc.dupe(u8, parsed.data) catch return;
-                    self.mutex.lockUncancelable(self.io);
-                    self.received.append(self.alloc, .{
-                        .file_hash = parsed.file_hash,
-                        .idx = parsed.idx,
-                        .data = duped_data,
-                    }) catch {
+
+                    _ = self.status_count.fetchAdd(1, .monotonic);
+                    if (self.cfg.status_delay) |delay| {
+                        try self.io.sleep(delay, .awake);
+                    }
+                    if (self.cfg.close_on_status) return;
+                    req.respond(self.cfg.status_body, .{
+                        .status = self.cfg.status_code,
+                        .keep_alive = req.head.keep_alive and !self.cfg.force_close_keep_alive,
+                    }) catch return;
+                },
+                .get_shard => {
+                    _ = self.shard_get_count.fetchAdd(1, .monotonic);
+                    if (self.cfg.shard_delay) |delay| {
+                        try self.io.sleep(delay, .awake);
+                    }
+                    req.respond(self.cfg.shard_body, .{
+                        .status = self.cfg.shard_status,
+                        .keep_alive = req.head.keep_alive and !self.cfg.force_close_keep_alive,
+                    }) catch return;
+                },
+                .upload_shard => {
+                    const attempt = self.upload_attempts.fetchAdd(1, .monotonic);
+                    const should_fail = self.cfg.fail_first_n_uploads == 0 or attempt < self.cfg.fail_first_n_uploads;
+                    const effective_close = self.cfg.close_on_upload and should_fail;
+                    const effective_status = if (should_fail) self.cfg.upload_status else .ok;
+
+                    const local_cur = self.active_uploads.fetchAdd(1, .acq_rel) + 1;
+                    defer _ = self.active_uploads.fetchSub(1, .acq_rel);
+                    record_peak(&self.max_concurrent_uploads, local_cur);
+
+                    if (self.cfg.shared_in_flight) |shared| {
+                        const shared_cur = shared.fetchAdd(1, .acq_rel) + 1;
+                        if (self.cfg.shared_peak_in_flight) |shared_peak| {
+                            record_peak(shared_peak, shared_cur);
+                        }
+                    }
+                    defer if (self.cfg.shared_in_flight) |shared| {
+                        _ = shared.fetchSub(1, .acq_rel);
+                    };
+
+                    var body_buf: [4096]u8 = undefined;
+                    const body_reader = req.readerExpectNone(&body_buf);
+                    var body_out: std.Io.Writer.Allocating = .init(self.alloc);
+                    defer body_out.deinit();
+                    _ = body_reader.streamRemaining(&body_out.writer) catch return;
+
+                    if (self.cfg.upload_delay) |delay| {
+                        try self.io.sleep(delay, .awake);
+                    }
+
+                    if (effective_close) return;
+
+                    if (effective_status == .ok) {
+                        const parsed = protocol.ShardPayload.from_bytes(body_out.written()) catch {
+                            req.respond("bad payload", .{ .status = .bad_request }) catch return;
+                            continue;
+                        };
+                        const duped_data = self.alloc.dupe(u8, parsed.data) catch return;
+                        self.mutex.lockUncancelable(self.io);
+                        self.received.append(self.alloc, .{
+                            .file_hash = parsed.file_hash,
+                            .idx = parsed.idx,
+                            .data = duped_data,
+                        }) catch {
+                            self.mutex.unlock(self.io);
+                            self.alloc.free(duped_data);
+                            return;
+                        };
                         self.mutex.unlock(self.io);
-                        self.alloc.free(duped_data);
-                        return;
-                    };
-                    self.mutex.unlock(self.io);
-                    _ = self.upload_count.fetchAdd(1, .monotonic);
-                }
+                        _ = self.upload_count.fetchAdd(1, .monotonic);
+                    }
 
-                req.respond(self.cfg.upload_response_body, .{
-                    .status = effective_status,
-                    .keep_alive = req.head.keep_alive and !self.cfg.force_close_keep_alive,
-                }) catch return;
-            } else {
-                req.respond("not found", .{ .status = .not_found }) catch return;
+                    req.respond(self.cfg.upload_response_body, .{
+                        .status = effective_status,
+                        .keep_alive = req.head.keep_alive and !self.cfg.force_close_keep_alive,
+                    }) catch return;
+                },
+                .bad_request => |msg| {
+                    req.respond(msg, .{ .status = .bad_request }) catch return;
+                },
+                .not_found => {
+                    req.respond("not found", .{ .status = .not_found }) catch return;
+                },
             }
         }
     }
@@ -1255,10 +1164,10 @@ test "client: fetch_remote_shards requests only k peers first and expands on fai
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
 
-        const jobs = [_]RemoteShardJob{
-            .{ .idx = 0, .peer_uri = peer1.uri() },
-            .{ .idx = 1, .peer_uri = peer2.uri() },
-            .{ .idx = 2, .peer_uri = peer3.uri() },
+        const jobs = [_]store.ShardLocation{
+            .{ .idx = 0, .uri = peer1.uri() },
+            .{ .idx = 1, .uri = peer2.uri() },
+            .{ .idx = 2, .uri = peer3.uri() },
         };
         var data_received = [_]?[]const u8{ null, null };
         var parity_received = [_]?[]const u8{null};
@@ -1266,19 +1175,18 @@ test "client: fetch_remote_shards requests only k peers first and expands on fai
         var fetched_total: usize = 0;
 
         try fetch_remote_shards(
-            io,
+            .{ .io = io, .trans = .tcp },
             alloc,
             arena.allocator(),
-            .tcp,
             file_hash,
-            8,
-            DEFAULT_PORT,
             &jobs,
-            &data_received,
-            &parity_received,
-            2,
-            &fetched_data,
-            &fetched_total,
+            .{
+                .data_received = &data_received,
+                .parity_received = &parity_received,
+                .fetched_data = &fetched_data,
+                .fetched_total = &fetched_total,
+                .expected_shard_size = 8,
+            },
             2,
             .fromSeconds(2),
             .fromMilliseconds(200),
@@ -1304,11 +1212,11 @@ test "client: fetch_remote_shards requests only k peers first and expands on fai
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
 
-        const jobs = [_]RemoteShardJob{
-            .{ .idx = 0, .peer_uri = peer_fail.uri() },
-            .{ .idx = 1, .peer_uri = peer_stall.uri() },
-            .{ .idx = 2, .peer_uri = peer_backup_1.uri() },
-            .{ .idx = 3, .peer_uri = peer_backup_2.uri() },
+        const jobs = [_]store.ShardLocation{
+            .{ .idx = 0, .uri = peer_fail.uri() },
+            .{ .idx = 1, .uri = peer_stall.uri() },
+            .{ .idx = 2, .uri = peer_backup_1.uri() },
+            .{ .idx = 3, .uri = peer_backup_2.uri() },
         };
         var data_received = [_]?[]const u8{ null, null };
         var parity_received = [_]?[]const u8{ null, null };
@@ -1317,19 +1225,18 @@ test "client: fetch_remote_shards requests only k peers first and expands on fai
 
         const start_ts = std.Io.Timestamp.now(io, .boot);
         try fetch_remote_shards(
-            io,
+            .{ .io = io, .trans = .tcp },
             alloc,
             arena.allocator(),
-            .tcp,
             file_hash,
-            8,
-            DEFAULT_PORT,
             &jobs,
-            &data_received,
-            &parity_received,
-            2,
-            &fetched_data,
-            &fetched_total,
+            .{
+                .data_received = &data_received,
+                .parity_received = &parity_received,
+                .fetched_data = &fetched_data,
+                .fetched_total = &fetched_total,
+                .expected_shard_size = 8,
+            },
             2,
             .fromSeconds(2),
             .fromMilliseconds(100),
@@ -1384,7 +1291,7 @@ test "client: fetch_peer_statuses queries peers concurrently and skips failing o
     };
 
     const start_ts = std.Io.Timestamp.now(io, .boot);
-    const nodes_info = try fetch_peer_statuses(io, alloc, arena.allocator(), .tcp, &peers, DEFAULT_PORT, .{
+    const nodes_info = try fetch_peer_statuses(.{ .io = io, .trans = .tcp }, alloc, arena.allocator(), &peers, .{
         .max_concurrent_uploads = 4,
         .status_timeout = .fromMilliseconds(150),
     });
@@ -1411,8 +1318,8 @@ test "client: upload_shards uploads concurrently across peers with zero-copy wir
     defer tmp.cleanup();
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir_len = try tmp.dir.realPath(io, &dir_buf);
-    var s = try store.ShardStore.init(io, alloc, dir_buf[0..dir_len]);
-    defer s.deinit(alloc);
+    const s = try store.ShardStore.init(io, dir_buf[0..dir_len]);
+    const d = try disk.ShardDisk.init(io, dir_buf[0..dir_len]);
 
     var shared_in_flight: std.atomic.Value(usize) = .init(0);
     var shared_peak: std.atomic.Value(usize) = .init(0);
@@ -1448,7 +1355,11 @@ test "client: upload_shards uploads concurrently across peers with zero-copy wir
         .shard_size = 12,
         .shard_counts = .{ .data = 3, .parity = 1 },
     };
-    try s.store_file(&meta);
+    {
+        var store_conn = try s.get_conn();
+        defer store_conn.deinit();
+        try store_conn.store_file(&meta);
+    }
 
     const data_shards = [_][]const u8{
         "data-shard-0",
@@ -1459,22 +1370,21 @@ test "client: upload_shards uploads concurrently across peers with zero-copy wir
         "parity-shd-0",
     };
     const allocations = [_]shard_split.NodeAllocation{
-        .{ .target = .{ .remote = peer1.uri() }, .data_shards = 1, .parity_shards = 0 },
-        .{ .target = .{ .remote = peer2.uri() }, .data_shards = 1, .parity_shards = 0 },
-        .{ .target = .{ .remote = peer3.uri() }, .data_shards = 0, .parity_shards = 1 },
-        .{ .target = .local, .data_shards = 1, .parity_shards = 0 },
+        .{ .target = .{ .remote = peer1.uri() }, .shard_counts = .{ .data = 1, .parity = 0 } },
+        .{ .target = .{ .remote = peer2.uri() }, .shard_counts = .{ .data = 1, .parity = 0 } },
+        .{ .target = .{ .remote = peer3.uri() }, .shard_counts = .{ .data = 0, .parity = 1 } },
+        .{ .target = .local, .shard_counts = .{ .data = 1, .parity = 0 } },
     };
 
     try upload_shards(
-        io,
+        .{ .io = io, .trans = .tcp },
         alloc,
-        .tcp,
         &s,
+        &d,
         file_hash,
         &allocations,
         &data_shards,
         &parity_shards,
-        DEFAULT_PORT,
         .{ .max_concurrent_uploads = 8 },
     );
 
@@ -1494,12 +1404,15 @@ test "client: upload_shards uploads concurrently across peers with zero-copy wir
     try std.testing.expectEqual(@as(u32, 3), peer3.received.items[0].idx);
     try std.testing.expectEqualSlices(u8, "parity-shd-0", peer3.received.items[0].data);
 
+    var store_conn = try s.get_conn();
+    defer store_conn.deinit();
+
     // Only the 1 local shard (12 bytes) counts toward used_bytes.
-    try std.testing.expectEqual(@as(u64, 12), s.used_bytes());
+    try std.testing.expectEqual(@as(u64, 12), store_conn.used_bytes());
 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const records = (try s.get_file_shards(arena.allocator(), file_hash, true)).?;
+    const records = (try store_conn.get_file_shards(arena.allocator(), file_hash, true)).?;
     try std.testing.expectEqual(@as(usize, 4), records.shards.len);
 
     try std.testing.expectEqualStrings(peer1.uri(), records.shards[0].uri);
@@ -1528,8 +1441,8 @@ test "client: upload_shards serializes per-peer uploads and reuses keep-alive co
     defer tmp.cleanup();
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir_len = try tmp.dir.realPath(io, &dir_buf);
-    var s = try store.ShardStore.init(io, alloc, dir_buf[0..dir_len]);
-    defer s.deinit(alloc);
+    const s = try store.ShardStore.init(io, dir_buf[0..dir_len]);
+    const d = try disk.ShardDisk.init(io, dir_buf[0..dir_len]);
 
     const peer = try MockPeerServer.start(io, alloc, .{
         .upload_delay = .fromMilliseconds(15),
@@ -1538,31 +1451,34 @@ test "client: upload_shards serializes per-peer uploads and reuses keep-alive co
 
     const file_hash: [shard.HASH_LENGTH]u8 = @splat(0x7c);
     const key: [shard.KEY_LENGTH]u8 = @splat(0x22);
-    try s.store_file(&.{
-        .file_uri = "/tmp/keepalive.bin",
-        .key = key,
-        .hash = file_hash,
-        .original_size = 16,
-        .shard_size = 8,
-        .shard_counts = .{ .data = 1, .parity = 3 },
-    });
+    {
+        var store_conn = try s.get_conn();
+        defer store_conn.deinit();
+        try store_conn.store_file(&.{
+            .file_uri = "/tmp/keepalive.bin",
+            .key = key,
+            .hash = file_hash,
+            .original_size = 16,
+            .shard_size = 8,
+            .shard_counts = .{ .data = 1, .parity = 3 },
+        });
+    }
 
     const data_shards = [_][]const u8{"shard-d0"};
     const parity_shards = [_][]const u8{ "shard-p0", "shard-p1", "shard-p2" };
     const allocations = [_]shard_split.NodeAllocation{
-        .{ .target = .{ .remote = peer.uri() }, .data_shards = 1, .parity_shards = 3 },
+        .{ .target = .{ .remote = peer.uri() }, .shard_counts = .{ .data = 1, .parity = 3 } },
     };
 
     try upload_shards(
-        io,
+        .{ .io = io, .trans = .tcp },
         alloc,
-        .tcp,
         &s,
+        &d,
         file_hash,
         &allocations,
         &data_shards,
         &parity_shards,
-        DEFAULT_PORT,
         .{ .max_concurrent_uploads = 8 },
     );
 
@@ -1579,8 +1495,8 @@ test "client: upload_shards falls back to local storage with remote_queue on HTT
     defer tmp.cleanup();
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir_len = try tmp.dir.realPath(io, &dir_buf);
-    var s = try store.ShardStore.init(io, alloc, dir_buf[0..dir_len]);
-    defer s.deinit(alloc);
+    const s = try store.ShardStore.init(io, dir_buf[0..dir_len]);
+    const d = try disk.ShardDisk.init(io, dir_buf[0..dir_len]);
 
     const peer_500 = try MockPeerServer.start(io, alloc, .{
         .upload_status = .internal_server_error,
@@ -1597,42 +1513,48 @@ test "client: upload_shards falls back to local storage with remote_queue on HTT
 
     const file_hash: [shard.HASH_LENGTH]u8 = @splat(0x99);
     const key: [shard.KEY_LENGTH]u8 = @splat(0x55);
-    try s.store_file(&.{
-        .file_uri = "/tmp/fallback.bin",
-        .key = key,
-        .hash = file_hash,
-        .original_size = 24,
-        .shard_size = 12,
-        .shard_counts = .{ .data = 2, .parity = 1 },
-    });
+    {
+        var store_conn = try s.get_conn();
+        defer store_conn.deinit();
+        try store_conn.store_file(&.{
+            .file_uri = "/tmp/fallback.bin",
+            .key = key,
+            .hash = file_hash,
+            .original_size = 24,
+            .shard_size = 12,
+            .shard_counts = .{ .data = 2, .parity = 1 },
+        });
+    }
 
     const data_shards = [_][]const u8{ "fail-500-shd", "dropped-shrd" };
     const parity_shards = [_][]const u8{"healthy-shrd"};
     const allocations = [_]shard_split.NodeAllocation{
-        .{ .target = .{ .remote = peer_500.uri() }, .data_shards = 1, .parity_shards = 0 },
-        .{ .target = .{ .remote = peer_drop.uri() }, .data_shards = 1, .parity_shards = 0 },
-        .{ .target = .{ .remote = peer_ok.uri() }, .data_shards = 0, .parity_shards = 1 },
+        .{ .target = .{ .remote = peer_500.uri() }, .shard_counts = .{ .data = 1, .parity = 0 } },
+        .{ .target = .{ .remote = peer_drop.uri() }, .shard_counts = .{ .data = 1, .parity = 0 } },
+        .{ .target = .{ .remote = peer_ok.uri() }, .shard_counts = .{ .data = 0, .parity = 1 } },
     };
 
     try upload_shards(
-        io,
+        .{ .io = io, .trans = .tcp },
         alloc,
-        .tcp,
         &s,
+        &d,
         file_hash,
         &allocations,
         &data_shards,
         &parity_shards,
-        DEFAULT_PORT,
         .{ .max_concurrent_uploads = 4 },
     );
 
+    var store_conn = try s.get_conn();
+    defer store_conn.deinit();
+
     // The two failed shards fell back to local_shards (24 bytes total).
-    try std.testing.expectEqual(@as(u64, 24), s.used_bytes());
+    try std.testing.expectEqual(@as(u64, 24), store_conn.used_bytes());
 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const records = (try s.get_file_shards(arena.allocator(), file_hash, true)).?;
+    const records = (try store_conn.get_file_shards(arena.allocator(), file_hash, true)).?;
     try std.testing.expectEqual(@as(usize, 3), records.shards.len);
 
     // Shard 0 (HTTP 500) -> local fallback with remote_queue = true.
@@ -1676,8 +1598,8 @@ test "client: max_concurrent_uploads bounds in-flight requests for status and up
     defer tmp.cleanup();
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir_len = try tmp.dir.realPath(io, &dir_buf);
-    var s = try store.ShardStore.init(io, alloc, dir_buf[0..dir_len]);
-    defer s.deinit(alloc);
+    const s = try store.ShardStore.init(io, dir_buf[0..dir_len]);
+    const d = try disk.ShardDisk.init(io, dir_buf[0..dir_len]);
 
     var shared_in_flight: std.atomic.Value(usize) = .init(0);
     var shared_peak: std.atomic.Value(usize) = .init(0);
@@ -1702,7 +1624,7 @@ test "client: max_concurrent_uploads bounds in-flight requests for status and up
     // 1. Bound status discovery concurrency to 2.
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const nodes_info = try fetch_peer_statuses(io, alloc, arena.allocator(), .tcp, &peer_uris, DEFAULT_PORT, .{
+    const nodes_info = try fetch_peer_statuses(.{ .io = io, .trans = .tcp }, alloc, arena.allocator(), &peer_uris, .{
         .max_concurrent_uploads = 2,
         .status_timeout = .fromSeconds(2),
     });
@@ -1714,33 +1636,36 @@ test "client: max_concurrent_uploads bounds in-flight requests for status and up
     shared_peak.store(0, .monotonic);
     const file_hash: [shard.HASH_LENGTH]u8 = @splat(0x31);
     const key: [shard.KEY_LENGTH]u8 = @splat(0x13);
-    try s.store_file(&.{
-        .file_uri = "/tmp/bounded.bin",
-        .key = key,
-        .hash = file_hash,
-        .original_size = 48,
-        .shard_size = 8,
-        .shard_counts = .{ .data = 6, .parity = 0 },
-    });
+    {
+        var store_conn = try s.get_conn();
+        defer store_conn.deinit();
+        try store_conn.store_file(&.{
+            .file_uri = "/tmp/bounded.bin",
+            .key = key,
+            .hash = file_hash,
+            .original_size = 48,
+            .shard_size = 8,
+            .shard_counts = .{ .data = 6, .parity = 0 },
+        });
+    }
 
     const data_shards = [_][]const u8{
         "shard-00", "shard-01", "shard-02", "shard-03", "shard-04", "shard-05",
     };
     var allocations: [6]shard_split.NodeAllocation = undefined;
     for (peer_uris, 0..) |uri, i| {
-        allocations[i] = .{ .target = .{ .remote = uri }, .data_shards = 1, .parity_shards = 0 };
+        allocations[i] = .{ .target = .{ .remote = uri }, .shard_counts = .{ .data = 1, .parity = 0 } };
     }
 
     try upload_shards(
-        io,
+        .{ .io = io, .trans = .tcp },
         alloc,
-        .tcp,
         &s,
+        &d,
         file_hash,
         &allocations,
         &data_shards,
         &.{},
-        DEFAULT_PORT,
         .{ .max_concurrent_uploads = 2 },
     );
 
@@ -1752,7 +1677,7 @@ test "client: max_concurrent_uploads bounds in-flight requests for status and up
 
     // 3. max_concurrent_uploads = 0 clamps to 1 worker without hanging.
     shared_peak.store(0, .monotonic);
-    const clamped_nodes = try fetch_peer_statuses(io, alloc, arena.allocator(), .tcp, peer_uris[0..2], DEFAULT_PORT, .{
+    const clamped_nodes = try fetch_peer_statuses(.{ .io = io, .trans = .tcp }, alloc, arena.allocator(), peer_uris[0..2], .{
         .max_concurrent_uploads = 0,
         .status_timeout = .fromSeconds(2),
     });
@@ -1788,7 +1713,7 @@ test "client: fetch_peer_statuses handles malformed JSON, EOF, unreachable peer,
     defer arena.deinit();
 
     // Empty peer list fast path.
-    const empty_res = try fetch_peer_statuses(io, alloc, arena.allocator(), .tcp, &.{}, DEFAULT_PORT, .{});
+    const empty_res = try fetch_peer_statuses(.{ .io = io, .trans = .tcp }, alloc, arena.allocator(), &.{}, .{});
     try std.testing.expectEqual(@as(usize, 0), empty_res.len);
 
     // Mixed failing peers + capacity underflow with status_timeout = .zero (direct path).
@@ -1798,7 +1723,7 @@ test "client: fetch_peer_statuses handles malformed JSON, EOF, unreachable peer,
         unreachable_uri,
         peer_underflow.uri(),
     };
-    const nodes_info = try fetch_peer_statuses(io, alloc, arena.allocator(), .tcp, &peers, DEFAULT_PORT, .{
+    const nodes_info = try fetch_peer_statuses(.{ .io = io, .trans = .tcp }, alloc, arena.allocator(), &peers, .{
         .max_concurrent_uploads = 4,
         .status_timeout = .zero,
     });
@@ -1809,7 +1734,7 @@ test "client: fetch_peer_statuses handles malformed JSON, EOF, unreachable peer,
 
     // All peers failing returns an empty slice cleanly.
     const only_bad = [_][]const u8{ peer_bad_json.uri(), peer_eof.uri(), unreachable_uri };
-    const none = try fetch_peer_statuses(io, alloc, arena.allocator(), .tcp, &only_bad, DEFAULT_PORT, .{
+    const none = try fetch_peer_statuses(.{ .io = io, .trans = .tcp }, alloc, arena.allocator(), &only_bad, .{
         .max_concurrent_uploads = 3,
         .status_timeout = .fromMilliseconds(200),
     });
@@ -1824,8 +1749,8 @@ test "client: upload_shards recovers after mid-batch drop, HTTP 500 body, and Co
     defer tmp.cleanup();
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir_len = try tmp.dir.realPath(io, &dir_buf);
-    var s = try store.ShardStore.init(io, alloc, dir_buf[0..dir_len]);
-    defer s.deinit(alloc);
+    const s = try store.ShardStore.init(io, dir_buf[0..dir_len]);
+    const d = try disk.ShardDisk.init(io, dir_buf[0..dir_len]);
 
     const peer_drop_first = try MockPeerServer.start(io, alloc, .{
         .close_on_upload = true,
@@ -1847,14 +1772,18 @@ test "client: upload_shards recovers after mid-batch drop, HTTP 500 body, and Co
 
     const file_hash: [shard.HASH_LENGTH]u8 = @splat(0xa4);
     const key: [shard.KEY_LENGTH]u8 = @splat(0x4a);
-    try s.store_file(&.{
-        .file_uri = "/tmp/recovery.bin",
-        .key = key,
-        .hash = file_hash,
-        .original_size = 64,
-        .shard_size = 8,
-        .shard_counts = .{ .data = 5, .parity = 3 },
-    });
+    {
+        var store_conn = try s.get_conn();
+        defer store_conn.deinit();
+        try store_conn.store_file(&.{
+            .file_uri = "/tmp/recovery.bin",
+            .key = key,
+            .hash = file_hash,
+            .original_size = 64,
+            .shard_size = 8,
+            .shard_counts = .{ .data = 5, .parity = 3 },
+        });
+    }
 
     const data_shards = [_][]const u8{
         "drop-sh0", "drop-sh1", "drop-sh2",
@@ -1864,21 +1793,20 @@ test "client: upload_shards recovers after mid-batch drop, HTTP 500 body, and Co
         "clse-sh5", "clse-sh6", "clse-sh7",
     };
     const allocations = [_]shard_split.NodeAllocation{
-        .{ .target = .{ .remote = peer_drop_first.uri() }, .data_shards = 3, .parity_shards = 0 },
-        .{ .target = .{ .remote = peer_500_then_ok.uri() }, .data_shards = 2, .parity_shards = 0 },
-        .{ .target = .{ .remote = peer_conn_close.uri() }, .data_shards = 0, .parity_shards = 3 },
+        .{ .target = .{ .remote = peer_drop_first.uri() }, .shard_counts = .{ .data = 3, .parity = 0 } },
+        .{ .target = .{ .remote = peer_500_then_ok.uri() }, .shard_counts = .{ .data = 2, .parity = 0 } },
+        .{ .target = .{ .remote = peer_conn_close.uri() }, .shard_counts = .{ .data = 0, .parity = 3 } },
     };
 
     try upload_shards(
-        io,
+        .{ .io = io, .trans = .tcp },
         alloc,
-        .tcp,
         &s,
+        &d,
         file_hash,
         &allocations,
         &data_shards,
         &parity_shards,
-        DEFAULT_PORT,
         .{ .max_concurrent_uploads = 4 },
     );
 
@@ -1897,7 +1825,9 @@ test "client: upload_shards recovers after mid-batch drop, HTTP 500 body, and Co
 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const records = (try s.get_file_shards(arena.allocator(), file_hash, true)).?;
+    var store_conn = try s.get_conn();
+    defer store_conn.deinit();
+    const records = (try store_conn.get_file_shards(arena.allocator(), file_hash, true)).?;
     try std.testing.expectEqual(@as(usize, 8), records.shards.len);
 
     try std.testing.expect(records.shards[0].remote_queue);
@@ -1918,8 +1848,8 @@ test "client: upload_shards falls back on unreachable peer and HTTP 302 redirect
     defer tmp.cleanup();
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir_len = try tmp.dir.realPath(io, &dir_buf);
-    var s = try store.ShardStore.init(io, alloc, dir_buf[0..dir_len]);
-    defer s.deinit(alloc);
+    const s = try store.ShardStore.init(io, dir_buf[0..dir_len]);
+    const d = try disk.ShardDisk.init(io, dir_buf[0..dir_len]);
 
     var closed_buf: [32]u8 = undefined;
     const unreachable_uri = try closedLoopbackUri(io, &closed_buf);
@@ -1931,37 +1861,42 @@ test "client: upload_shards falls back on unreachable peer and HTTP 302 redirect
 
     const file_hash: [shard.HASH_LENGTH]u8 = @splat(0xb7);
     const key: [shard.KEY_LENGTH]u8 = @splat(0x7b);
-    try s.store_file(&.{
-        .file_uri = "/tmp/unreachable_redirect.bin",
-        .key = key,
-        .hash = file_hash,
-        .original_size = 24,
-        .shard_size = 12,
-        .shard_counts = .{ .data = 2, .parity = 0 },
-    });
+    {
+        var store_conn = try s.get_conn();
+        defer store_conn.deinit();
+        try store_conn.store_file(&.{
+            .file_uri = "/tmp/unreachable_redirect.bin",
+            .key = key,
+            .hash = file_hash,
+            .original_size = 24,
+            .shard_size = 12,
+            .shard_counts = .{ .data = 2, .parity = 0 },
+        });
+    }
 
     const data_shards = [_][]const u8{ "unreach-shrd", "redirct-shrd" };
     const allocations = [_]shard_split.NodeAllocation{
-        .{ .target = .{ .remote = unreachable_uri }, .data_shards = 1, .parity_shards = 0 },
-        .{ .target = .{ .remote = peer_redirect.uri() }, .data_shards = 1, .parity_shards = 0 },
+        .{ .target = .{ .remote = unreachable_uri }, .shard_counts = .{ .data = 1, .parity = 0 } },
+        .{ .target = .{ .remote = peer_redirect.uri() }, .shard_counts = .{ .data = 1, .parity = 0 } },
     };
 
     try upload_shards(
-        io,
+        .{ .io = io, .trans = .tcp },
         alloc,
-        .tcp,
         &s,
+        &d,
         file_hash,
         &allocations,
         &data_shards,
         &.{},
-        DEFAULT_PORT,
         .{ .max_concurrent_uploads = 2 },
     );
 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const records = (try s.get_file_shards(arena.allocator(), file_hash, true)).?;
+    var store_conn = try s.get_conn();
+    defer store_conn.deinit();
+    const records = (try store_conn.get_file_shards(arena.allocator(), file_hash, true)).?;
     try std.testing.expectEqual(@as(usize, 2), records.shards.len);
 
     for (records.shards, data_shards) |rec, expected| {
@@ -1982,8 +1917,8 @@ test "client: upload_shards handles large concurrent payloads, zero-byte shards,
     defer tmp.cleanup();
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir_len = try tmp.dir.realPath(io, &dir_buf);
-    var s = try store.ShardStore.init(io, alloc, dir_buf[0..dir_len]);
-    defer s.deinit(alloc);
+    const s = try store.ShardStore.init(io, dir_buf[0..dir_len]);
+    const d = try disk.ShardDisk.init(io, dir_buf[0..dir_len]);
 
     const peer1 = try MockPeerServer.start(io, alloc, .{});
     defer peer1.stop();
@@ -2004,35 +1939,38 @@ test "client: upload_shards handles large concurrent payloads, zero-byte shards,
 
     const file_hash: [shard.HASH_LENGTH]u8 = @splat(0xc3);
     const key: [shard.KEY_LENGTH]u8 = @splat(0x3c);
-    try s.store_file(&.{
-        .file_uri = "/tmp/large_and_empty.bin",
-        .key = key,
-        .hash = file_hash,
-        .original_size = large_len * 2,
-        .shard_size = large_len,
-        .shard_counts = .{ .data = 3, .parity = 1 },
-    });
+    {
+        var store_conn = try s.get_conn();
+        defer store_conn.deinit();
+        try store_conn.store_file(&.{
+            .file_uri = "/tmp/large_and_empty.bin",
+            .key = key,
+            .hash = file_hash,
+            .original_size = large_len * 2,
+            .shard_size = large_len,
+            .shard_counts = .{ .data = 3, .parity = 1 },
+        });
+    }
 
     const data_shards = [_][]const u8{ large_a, large_b, "" };
     const parity_shards = [_][]const u8{""};
     const allocations = [_]shard_split.NodeAllocation{
-        .{ .target = .{ .remote = peer1.uri() }, .data_shards = 0, .parity_shards = 0 },
-        .{ .target = .{ .remote = peer1.uri() }, .data_shards = 1, .parity_shards = 0 },
-        .{ .target = .{ .remote = peer2.uri() }, .data_shards = 1, .parity_shards = 0 },
-        .{ .target = .{ .remote = peer3.uri() }, .data_shards = 1, .parity_shards = 0 },
-        .{ .target = .local, .data_shards = 0, .parity_shards = 1 },
+        .{ .target = .{ .remote = peer1.uri() }, .shard_counts = .{ .data = 0, .parity = 0 } },
+        .{ .target = .{ .remote = peer1.uri() }, .shard_counts = .{ .data = 1, .parity = 0 } },
+        .{ .target = .{ .remote = peer2.uri() }, .shard_counts = .{ .data = 1, .parity = 0 } },
+        .{ .target = .{ .remote = peer3.uri() }, .shard_counts = .{ .data = 1, .parity = 0 } },
+        .{ .target = .local, .shard_counts = .{ .data = 0, .parity = 1 } },
     };
 
     try upload_shards(
-        io,
+        .{ .io = io, .trans = .tcp },
         alloc,
-        .tcp,
         &s,
+        &d,
         file_hash,
         &allocations,
         &data_shards,
         &parity_shards,
-        DEFAULT_PORT,
         .{ .max_concurrent_uploads = 4 },
     );
 
@@ -2047,7 +1985,9 @@ test "client: upload_shards handles large concurrent payloads, zero-byte shards,
 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const records = (try s.get_file_shards(arena.allocator(), file_hash, true)).?;
+    var store_conn = try s.get_conn();
+    defer store_conn.deinit();
+    const records = (try store_conn.get_file_shards(arena.allocator(), file_hash, true)).?;
     try std.testing.expectEqual(@as(usize, 4), records.shards.len);
 
     // Local zero-byte parity shard written cleanly as an empty file.
@@ -2085,7 +2025,7 @@ test "client: external cancellation aborts in-flight fetch_peer_statuses and upl
             ) std.Io.Cancelable!void {
                 var arena = std.heap.ArenaAllocator.init(runner_alloc);
                 defer arena.deinit();
-                _ = fetch_peer_statuses(runner_io, runner_alloc, arena.allocator(), .tcp, uris, DEFAULT_PORT, .{
+                _ = fetch_peer_statuses(.{ .io = runner_io, .trans = .tcp }, runner_alloc, arena.allocator(), uris, .{
                     .max_concurrent_uploads = 2,
                     .status_timeout = .fromSeconds(10),
                 }) catch |err| switch (err) {
@@ -2110,45 +2050,49 @@ test "client: external cancellation aborts in-flight fetch_peer_statuses and upl
         defer tmp.cleanup();
         var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
         const dir_len = try tmp.dir.realPath(io, &dir_buf);
-        var s = try store.ShardStore.init(io, alloc, dir_buf[0..dir_len]);
-        defer s.deinit(alloc);
+        const s = try store.ShardStore.init(io, dir_buf[0..dir_len]);
+        const d = try disk.ShardDisk.init(io, dir_buf[0..dir_len]);
 
         const file_hash: [shard.HASH_LENGTH]u8 = @splat(0xd9);
         const key: [shard.KEY_LENGTH]u8 = @splat(0x9d);
-        try s.store_file(&.{
-            .file_uri = "/tmp/cancel.bin",
-            .key = key,
-            .hash = file_hash,
-            .original_size = 16,
-            .shard_size = 8,
-            .shard_counts = .{ .data = 2, .parity = 0 },
-        });
+        {
+            var store_conn = try s.get_conn();
+            defer store_conn.deinit();
+            try store_conn.store_file(&.{
+                .file_uri = "/tmp/cancel.bin",
+                .key = key,
+                .hash = file_hash,
+                .original_size = 16,
+                .shard_size = 8,
+                .shard_counts = .{ .data = 2, .parity = 0 },
+            });
+        }
 
         const data_shards = [_][]const u8{ "cancel-0", "cancel-1" };
         const allocations = [_]shard_split.NodeAllocation{
-            .{ .target = .{ .remote = peer_slow_1.uri() }, .data_shards = 1, .parity_shards = 0 },
-            .{ .target = .{ .remote = peer_slow_2.uri() }, .data_shards = 1, .parity_shards = 0 },
+            .{ .target = .{ .remote = peer_slow_1.uri() }, .shard_counts = .{ .data = 1, .parity = 0 } },
+            .{ .target = .{ .remote = peer_slow_2.uri() }, .shard_counts = .{ .data = 1, .parity = 0 } },
         };
 
         const UploadRunner = struct {
             fn run(
                 runner_io: std.Io,
                 runner_alloc: std.mem.Allocator,
-                shard_store_ptr: *store.ShardStore,
+                shard_store_ptr: *const store.ShardStore,
+                shard_disk_ptr: *const disk.ShardDisk,
                 hash: [shard.HASH_LENGTH]u8,
                 allocs: []const shard_split.NodeAllocation,
                 shards: []const []const u8,
             ) std.Io.Cancelable!void {
                 upload_shards(
-                    runner_io,
+                    .{ .io = runner_io, .trans = .tcp },
                     runner_alloc,
-                    .tcp,
                     shard_store_ptr,
+                    shard_disk_ptr,
                     hash,
                     allocs,
                     shards,
                     &.{},
-                    DEFAULT_PORT,
                     .{ .max_concurrent_uploads = 2 },
                 ) catch |err| switch (err) {
                     error.Canceled => return error.Canceled,
@@ -2163,6 +2107,7 @@ test "client: external cancellation aborts in-flight fetch_peer_statuses and upl
             io,
             alloc,
             &s,
+            &d,
             file_hash,
             &allocations,
             &data_shards,
@@ -2172,4 +2117,80 @@ test "client: external cancellation aborts in-flight fetch_peer_statuses and upl
         const elapsed_ms = @divTrunc(start_ts.untilNow(io, .boot).nanoseconds, std.time.ns_per_ms);
         try std.testing.expect(elapsed_ms < 1000);
     }
+}
+
+test "client: upload_shards falls back to local remote_queue when peer stalls past upload_timeout" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const s = try store.ShardStore.init(io, dir_buf[0..dir_len]);
+    const d = try disk.ShardDisk.init(io, dir_buf[0..dir_len]);
+
+    const peer_stall = try MockPeerServer.start(io, alloc, .{
+        .upload_delay = .fromSeconds(5),
+    });
+    defer peer_stall.stop();
+
+    const peer_ok = try MockPeerServer.start(io, alloc, .{});
+    defer peer_ok.stop();
+
+    const file_hash: [shard.HASH_LENGTH]u8 = @splat(0xe2);
+    const key: [shard.KEY_LENGTH]u8 = @splat(0x2e);
+    {
+        var store_conn = try s.get_conn();
+        defer store_conn.deinit();
+        try store_conn.store_file(&.{
+            .file_uri = "/tmp/upload_timeout.bin",
+            .key = key,
+            .hash = file_hash,
+            .original_size = 16,
+            .shard_size = 8,
+            .shard_counts = .{ .data = 2, .parity = 0 },
+        });
+    }
+
+    const data_shards = [_][]const u8{ "stall-00", "fast--01" };
+    const allocations = [_]shard_split.NodeAllocation{
+        .{ .target = .{ .remote = peer_stall.uri() }, .shard_counts = .{ .data = 1, .parity = 0 } },
+        .{ .target = .{ .remote = peer_ok.uri() }, .shard_counts = .{ .data = 1, .parity = 0 } },
+    };
+
+    const start_ts = std.Io.Timestamp.now(io, .boot);
+    try upload_shards(
+        .{ .io = io, .trans = .tcp },
+        alloc,
+        &s,
+        &d,
+        file_hash,
+        &allocations,
+        &data_shards,
+        &.{},
+        .{
+            .max_concurrent_uploads = 2,
+            .upload_timeout = .fromMilliseconds(120),
+        },
+    );
+    const elapsed_ms = @divTrunc(start_ts.untilNow(io, .boot).nanoseconds, std.time.ns_per_ms);
+    try std.testing.expect(elapsed_ms < 1000);
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var store_conn = try s.get_conn();
+    defer store_conn.deinit();
+    const records = (try store_conn.get_file_shards(arena.allocator(), file_hash, true)).?;
+    try std.testing.expectEqual(@as(usize, 2), records.shards.len);
+
+    // Timed-out peer shard fell back to local remote_queue.
+    try std.testing.expect(records.shards[0].remote_queue);
+    const local_bytes = try d.read_shard(alloc, records.shards[0].uri, 1024);
+    defer alloc.free(local_bytes);
+    try std.testing.expectEqualSlices(u8, "stall-00", local_bytes);
+
+    // Healthy peer shard succeeded remotely.
+    try std.testing.expect(!records.shards[1].remote_queue);
+    try std.testing.expectEqualStrings(peer_ok.uri(), records.shards[1].uri);
 }

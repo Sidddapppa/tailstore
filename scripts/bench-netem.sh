@@ -16,8 +16,8 @@
 #   --force-derp          Block direct node-to-node UDP to force local DERP relay fallback
 #   --cpu-quota PCT       Wrap nodes with systemd-run --scope -p CPUQuota=PCT% (e.g. 50)
 #   --io-write-max SPEC   Wrap nodes with systemd-run -p IOWriteBandwidthMax=SPEC (e.g. "/dev/nvme0n1 20M")
-#   --run-user USER       Unprivileged user to run decentralized_nas/testcontrol (default: $SUDO_USER or $USER)
-#   --bin-dir DIR         Directory containing decentralized_nas and testcontrol (default: <repo>/zig-out/bin)
+#   --run-user USER       Unprivileged user to run tailstore/testcontrol (default: $SUDO_USER or $USER)
+#   --bin-dir DIR         Directory containing tailstore and testcontrol (default: <repo>/zig-out/bin)
 #   --dry-run             Print planned topology and tc/ip commands without executing (no root required)
 #   -h, --help            Show this help message
 
@@ -42,7 +42,6 @@ BRIDGE="br-ts"
 BRIDGE_IP="10.200.0.1"
 BRIDGE_CIDR="10.200.0.1/24"
 NODE_SUBNET="10.200.0.0/24"
-ADMIN_PORT=18080
 NODE_CAPACITY_BYTES=$((512 * 1024 * 1024))
 
 usage() {
@@ -182,7 +181,7 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
             exit 1
         fi
     done
-    if [[ ! -x "${BIN_DIR}/decentralized_nas" || ! -x "${BIN_DIR}/testcontrol" ]]; then
+    if [[ ! -x "${BIN_DIR}/tailstore" || ! -x "${BIN_DIR}/testcontrol" ]]; then
         echo "Error: binaries not found in ${BIN_DIR}. Run 'zig build' first." >&2
         exit 1
     fi
@@ -263,7 +262,7 @@ done
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
     echo ""
-    echo "[dry-run] Would launch testcontrol on ${BRIDGE_IP}, start ${NUM_NODES} decentralized_nas nodes as ${RUN_USER}, wait for tailnet convergence, and run ${ITERATIONS} upload/download iterations."
+    echo "[dry-run] Would launch testcontrol on ${BRIDGE_IP}, start ${NUM_NODES} tailstore nodes as ${RUN_USER}, wait for tailnet convergence, and run ${ITERATIONS} upload/download iterations."
     exit 0
 fi
 
@@ -293,7 +292,7 @@ if [[ -z "$CONTROL_URL" ]]; then
 fi
 echo "Local testcontrol ready at ${CONTROL_URL}"
 
-# 5. Launch N decentralized_nas nodes inside their respective namespaces as RUN_USER
+# 5. Launch N tailstore nodes inside their respective namespaces as RUN_USER
 for ((i = 0; i < NUM_NODES; i++)); do
     ns="ts-node${i}"
     prof="${PROFILES[$i]}"
@@ -321,11 +320,10 @@ EOF
         env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy \
         NO_PROXY="127.0.0.1,localhost,${BRIDGE_IP}" \
         TS_NO_LOGS_NO_SUPPORT=true \
-        "${BIN_DIR}/decentralized_nas" serve \
+        "${BIN_DIR}/tailstore" serve \
             --app-dir "$node_dir" \
             --hostname "node-${i}" \
             --control-url "$CONTROL_URL" \
-            --admin-listen "127.0.0.1:${ADMIN_PORT}" \
             --persistent \
         >"${node_dir}/ready.json" 2>"${node_dir}/node.err" &
     NODE_PIDS+=("$!")
@@ -351,7 +349,7 @@ CONVERGED=0
 for _ in $(seq 1 150); do
     all_ok=1
     for ((i = 0; i < NUM_NODES; i++)); do
-        st="$(ip netns exec "ts-node${i}" curl -sS --max-time 2 "http://127.0.0.1:${ADMIN_PORT}/admin/status" 2>/dev/null || true)"
+        st="$(sudo -u "$RUN_USER" "${BIN_DIR}/tailstore" status --app-dir "${WORK_DIR}/node-${i}" 2>/dev/null || true)"
         if [[ -z "$st" ]]; then
             all_ok=0
             break
@@ -389,7 +387,7 @@ dd if=/dev/urandom of="$PAYLOAD" bs=1024 count=$(( (FILE_SIZE + 1023) / 1024 )) 
 truncate -s "$FILE_SIZE" "$PAYLOAD"
 chown "${RUN_USER}:" "$PAYLOAD"
 
-UPLOADER_NS="ts-node${UPLOADER_IDX}"
+UPLOADER_DIR="${WORK_DIR}/node-${UPLOADER_IDX}"
 TOTAL_UP_MS=0
 TOTAL_DL_MS=0
 
@@ -397,10 +395,7 @@ printf "%-6s %-12s %-12s %-12s %-12s %-12s\n" "Iter" "Upload(ms)" "Up(MB/s)" "Do
 printf "%-6s %-12s %-12s %-12s %-12s %-12s\n" "----" "----------" "--------" "------------" "----------" "-----------"
 
 for ((iter = 1; iter <= ITERATIONS; iter++)); do
-    up_json="$(ip netns exec "$UPLOADER_NS" curl -sS -X POST \
-        -H "Content-Type: application/json" \
-        -d "{\"file_path\":\"${PAYLOAD}\"}" \
-        "http://127.0.0.1:${ADMIN_PORT}/admin/upload")"
+    up_json="$(sudo -u "$RUN_USER" "${BIN_DIR}/tailstore" upload --app-dir "$UPLOADER_DIR" "$PAYLOAD")"
 
     read -r file_hash up_ms k_shards m_shards <<< "$(python3 -c '
 import json, sys
@@ -412,10 +407,7 @@ print(d["hash"], d["duration_ms"], d["data_shards"], d["parity_shards"])
 ' "$up_json")"
 
     out_file="${WORK_DIR}/reconstructed_${iter}.bin"
-    dl_json="$(ip netns exec "$UPLOADER_NS" curl -sS -X POST \
-        -H "Content-Type: application/json" \
-        -d "{\"hash\":\"${file_hash}\",\"out_path\":\"${out_file}\"}" \
-        "http://127.0.0.1:${ADMIN_PORT}/admin/download")"
+    dl_json="$(sudo -u "$RUN_USER" "${BIN_DIR}/tailstore" download --app-dir "$UPLOADER_DIR" "$file_hash" --out "$out_file")"
 
     dl_ms="$(python3 -c '
 import json, sys

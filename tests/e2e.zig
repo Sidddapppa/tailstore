@@ -2,61 +2,17 @@ const std = @import("std");
 const e2e_config = @import("e2e_config");
 const tailstore = @import("tailstore");
 
-const tailscale = tailstore.tailscale;
-const client = tailstore.client;
+const config_mod = tailstore.config;
+const control = tailstore.control;
+const http = tailstore.http;
 const shard = tailstore.shard;
 const store = tailstore.store;
-const shard_split = tailstore.shard_split;
 
 const CONVERGENCE_TIMEOUT_MS: i64 = 30_000;
 
-const ReadyLine = struct {
-    hostname: []const u8,
-    ip: []const u8,
-    port: u16,
-    admin_addr: ?[]const u8 = null,
-};
-
-const AdminPeer = struct {
-    hostname: []const u8,
-    ip: []const u8,
-    online: bool,
-};
-
-const AdminStatus = struct {
-    hostname: []const u8,
-    ip: []const u8,
-    port: u16,
-    backend_state: []const u8,
-    used_capacity: u64,
-    total_capacity: u64,
-    peers: []const AdminPeer,
-};
-
-const AdminUploadResp = struct {
-    hash: []const u8,
-    original_size: u64,
-    shard_size: u64,
-    data_shards: u32,
-    parity_shards: u32,
-    duration_ms: u64,
-};
-
-const AdminDownloadResp = struct {
-    hash: []const u8,
-    size: u64,
-    duration_ms: u64,
-};
-
-const AdminErrorResp = struct {
-    @"error": []const u8,
-};
-
 const NodeSpec = struct {
     hostname: []const u8,
-    availability: shard_split.Availability,
-    capacity_bytes: u64,
-    fault_tolerance: shard_split.FaultTolerance,
+    config: config_mod.Config,
     persistent: bool = true,
     fail_upload_status: ?u16 = null,
 };
@@ -161,7 +117,7 @@ const NodeProc = struct {
     control_url: []const u8,
     child: ?std.process.Child = null,
     ip: ?[]u8 = null,
-    admin_port: u16 = 0,
+    control_socket: ?[]u8 = null,
 
     fn init(
         io: std.Io,
@@ -180,18 +136,7 @@ const NodeProc = struct {
         const cfg_path = try std.fs.path.join(alloc, &.{ app_dir, "config.json" });
         defer alloc.free(cfg_path);
 
-        const cfg_json = try std.fmt.allocPrint(alloc,
-            \\{{
-            \\  "fault_tolerance": {{ "high": {d}, "low": {d} }},
-            \\  "availability": "{s}",
-            \\  "capacity_bytes": {d}
-            \\}}
-        , .{
-            spec.fault_tolerance.high,
-            spec.fault_tolerance.low,
-            @tagName(spec.availability),
-            spec.capacity_bytes,
-        });
+        const cfg_json = try std.fmt.allocPrint(alloc, "{f}", .{std.json.fmt(spec.config, .{})});
         defer alloc.free(cfg_json);
 
         const f = try std.Io.Dir.createFileAbsolute(io, cfg_path, .{});
@@ -218,8 +163,6 @@ const NodeProc = struct {
             self.spec.hostname,
             "--control-url",
             self.control_url,
-            "--admin-listen",
-            "127.0.0.1:0",
         });
 
         if (self.spec.persistent) {
@@ -245,18 +188,15 @@ const NodeProc = struct {
         const line = try read_line_blocking(io, alloc, stdout, 4096);
         defer alloc.free(line);
 
-        const parsed = try std.json.parseFromSlice(ReadyLine, alloc, line, .{
+        const parsed = try std.json.parseFromSlice(control.ReadyLine, alloc, line, .{
             .ignore_unknown_fields = true,
         });
         defer parsed.deinit();
 
-        const admin_addr = parsed.value.admin_addr orelse return error.MissingAdminAddr;
-        const colon = std.mem.lastIndexOfScalar(u8, admin_addr, ':') orelse return error.InvalidAdminAddr;
-        const admin_port = try std.fmt.parseInt(u16, admin_addr[colon + 1 ..], 10);
-
         if (self.ip) |old_ip| alloc.free(old_ip);
         self.ip = try alloc.dupe(u8, parsed.value.ip);
-        self.admin_port = admin_port;
+        if (self.control_socket) |old_sock| alloc.free(old_sock);
+        self.control_socket = try alloc.dupe(u8, parsed.value.control_socket);
         self.child = child;
     }
 
@@ -269,11 +209,10 @@ const NodeProc = struct {
 
     fn stop(self: *NodeProc, io: std.Io, alloc: std.mem.Allocator) void {
         if (self.child) |*ch| {
-            // Try graceful shutdown via admin endpoint first, fall back to kill.
-            if (self.admin_port != 0) {
-                if (client.http_request(io, alloc, .{ .tcp = {} }, "127.0.0.1", self.admin_port, .POST, "/admin/shutdown", null)) |resp_val| {
-                    var resp = resp_val;
-                    resp.deinit(alloc);
+            // Try graceful shutdown via local control socket first, fall back to kill.
+            if (self.control_socket) |sock| {
+                const cli = control.ControlClient.init(io, sock);
+                if (cli.shutdown(alloc)) {
                     _ = ch.wait(io) catch {
                         ch.kill(io);
                     };
@@ -292,18 +231,19 @@ const NodeProc = struct {
             alloc.free(ip);
             self.ip = null;
         }
+        if (self.control_socket) |sock| {
+            alloc.free(sock);
+            self.control_socket = null;
+        }
         alloc.free(self.app_dir);
     }
 
-    fn admin_status(self: *const NodeProc, io: std.Io, alloc: std.mem.Allocator) !std.json.Parsed(AdminStatus) {
-        var resp = try client.http_request(io, alloc, .{ .tcp = {} }, "127.0.0.1", self.admin_port, .GET, "/admin/status", null);
-        defer resp.deinit(alloc);
-        if (resp.status != .ok) return error.AdminHttpError;
+    fn control_client(self: *const NodeProc, io: std.Io) control.ControlClient {
+        return control.ControlClient.init(io, self.control_socket.?);
+    }
 
-        return try std.json.parseFromSlice(AdminStatus, alloc, resp.body, .{
-            .ignore_unknown_fields = true,
-            .allocate = .alloc_always,
-        });
+    fn admin_status(self: *const NodeProc, io: std.Io, alloc: std.mem.Allocator) !std.json.Parsed(control.StatusResponse) {
+        return try self.control_client(io).status(alloc);
     }
 
     fn admin_upload_raw(
@@ -311,12 +251,8 @@ const NodeProc = struct {
         io: std.Io,
         alloc: std.mem.Allocator,
         file_path: []const u8,
-    ) !client.HttpResponse {
-        const Req = struct { file_path: []const u8 };
-        const req_body = try std.fmt.allocPrint(alloc, "{f}", .{std.json.fmt(Req{ .file_path = file_path }, .{})});
-        defer alloc.free(req_body);
-
-        return try client.http_request(io, alloc, .{ .tcp = {} }, "127.0.0.1", self.admin_port, .POST, "/admin/upload", req_body);
+    ) !http.Response {
+        return try self.control_client(io).upload_raw(alloc, file_path);
     }
 
     fn admin_download_raw(
@@ -324,16 +260,9 @@ const NodeProc = struct {
         io: std.Io,
         alloc: std.mem.Allocator,
         hash_hex: []const u8,
-        out_path: []const u8,
-    ) !client.HttpResponse {
-        const Req = struct { hash: []const u8, out_path: []const u8 };
-        const req_body = try std.fmt.allocPrint(alloc, "{f}", .{std.json.fmt(Req{
-            .hash = hash_hex,
-            .out_path = out_path,
-        }, .{})});
-        defer alloc.free(req_body);
-
-        return try client.http_request(io, alloc, .{ .tcp = {} }, "127.0.0.1", self.admin_port, .POST, "/admin/download", req_body);
+        out_path: ?[]const u8,
+    ) !http.Response {
+        return try self.control_client(io).download_raw(alloc, hash_hex, out_path);
     }
 };
 
@@ -437,11 +366,11 @@ test "e2e: upload, SQLite+disk verification, reconstruction, chaos SIGKILL, and 
     defer tc.deinit(io, alloc);
 
     const specs = [_]NodeSpec{
-        .{ .hostname = "node-0", .availability = .high, .capacity_bytes = 2 * 1024 * 1024, .fault_tolerance = .{ .high = 1, .low = 1 } },
-        .{ .hostname = "node-1", .availability = .high, .capacity_bytes = 1024 * 1024, .fault_tolerance = .{ .high = 1, .low = 1 } },
-        .{ .hostname = "node-2", .availability = .high, .capacity_bytes = 512 * 1024, .fault_tolerance = .{ .high = 1, .low = 1 } },
-        .{ .hostname = "node-3", .availability = .low, .capacity_bytes = 1024 * 1024, .fault_tolerance = .{ .high = 1, .low = 1 } },
-        .{ .hostname = "node-4", .availability = .low, .capacity_bytes = 512 * 1024, .fault_tolerance = .{ .high = 1, .low = 1 } },
+        .{ .hostname = "node-0", .config = .{ .availability = .high, .capacity_bytes = 2 * 1024 * 1024, .fault_tolerance = .{ .high = 1, .low = 1 } } },
+        .{ .hostname = "node-1", .config = .{ .availability = .high, .capacity_bytes = 1024 * 1024, .fault_tolerance = .{ .high = 1, .low = 1 } } },
+        .{ .hostname = "node-2", .config = .{ .availability = .high, .capacity_bytes = 512 * 1024, .fault_tolerance = .{ .high = 1, .low = 1 } } },
+        .{ .hostname = "node-3", .config = .{ .availability = .low, .capacity_bytes = 1024 * 1024, .fault_tolerance = .{ .high = 1, .low = 1 } } },
+        .{ .hostname = "node-4", .config = .{ .availability = .low, .capacity_bytes = 512 * 1024, .fault_tolerance = .{ .high = 1, .low = 1 } } },
     };
 
     var nodes: [specs.len]NodeProc = undefined;
@@ -468,7 +397,7 @@ test "e2e: upload, SQLite+disk verification, reconstruction, chaos SIGKILL, and 
     defer up_resp.deinit(alloc);
     try std.testing.expectEqual(std.http.Status.ok, up_resp.status);
 
-    const up_parsed = try std.json.parseFromSlice(AdminUploadResp, alloc, up_resp.body, .{
+    const up_parsed = try std.json.parseFromSlice(control.UploadResponse, alloc, up_resp.body, .{
         .ignore_unknown_fields = true,
     });
     defer up_parsed.deinit();
@@ -480,18 +409,20 @@ test "e2e: upload, SQLite+disk verification, reconstruction, chaos SIGKILL, and 
     var file_hash: [shard.HASH_LENGTH]u8 = undefined;
     _ = try std.fmt.hexToBytes(&file_hash, up_parsed.value.hash);
 
-    // 2. Verify SQLite records and shard files on disk across all participating nodes.
+    // 2. Verify SQLite records (including original file_path) and shard files on disk across all participating nodes.
     {
         const node0_data_dir = try std.fs.path.join(alloc, &.{ nodes[0].app_dir, "data" });
         defer alloc.free(node0_data_dir);
-        var s0 = try store.ShardStore.init(io, alloc, node0_data_dir);
-        defer s0.deinit(alloc);
+        const s0 = try store.ShardStore.init(io, node0_data_dir);
+        var store_conn = try s0.get_conn();
+        defer store_conn.deinit();
 
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
 
-        const rec = (try s0.get_file_shards(arena.allocator(), file_hash, true)).?;
+        const rec = (try store_conn.get_file_shards(arena.allocator(), file_hash, true)).?;
         const meta = rec.metadata.?;
+        try std.testing.expectEqualStrings(sample.path, meta.file_uri);
         try std.testing.expectEqual(@as(u64, sample.bytes.len), meta.original_size);
         try std.testing.expectEqual(up_parsed.value.data_shards + up_parsed.value.parity_shards, rec.shards.len);
 
@@ -507,10 +438,11 @@ test "e2e: upload, SQLite+disk verification, reconstruction, chaos SIGKILL, and 
                 remote_count += 1;
                 const peer_node = find_node_by_ip(&nodes, si.uri) orelse return error.UnknownPeerIp;
                 const peer_data_dir = try std.fs.path.join(arena.allocator(), &.{ peer_node.app_dir, "data" });
-                var ps = try store.ShardStore.init(io, alloc, peer_data_dir);
-                defer ps.deinit(alloc);
+                const ps = try store.ShardStore.init(io, peer_data_dir);
+                var peer_conn = try ps.get_conn();
+                defer peer_conn.deinit();
 
-                const peer_shard_uri = (try ps.get_shard_uri(arena.allocator(), file_hash, si.idx)) orelse
+                const peer_shard_uri = (try peer_conn.get_shard_uri(arena.allocator(), file_hash, si.idx)) orelse
                     return error.MissingRemoteShardRecord;
                 try std.testing.expect(std.fs.path.isAbsolute(peer_shard_uri));
                 const peer_bytes = try read_all_file(io, arena.allocator(), peer_shard_uri);
@@ -521,15 +453,21 @@ test "e2e: upload, SQLite+disk verification, reconstruction, chaos SIGKILL, and 
         try std.testing.expect(remote_count >= 2);
     }
 
-    // 3. Round-trip download & reconstruction with all nodes online.
-    const out_full = try std.fs.path.join(alloc, &.{ root_dir, "recovered_full.bin" });
-    defer alloc.free(out_full);
+    // 3. Round-trip download & reconstruction with all nodes online:
+    //    delete original file first and restore with out_path == null so it writes back to sample.path.
+    try std.Io.Dir.deleteFileAbsolute(io, sample.path);
     {
-        var dl_resp = try nodes[0].admin_download_raw(io, alloc, up_parsed.value.hash, out_full);
+        var dl_resp = try nodes[0].admin_download_raw(io, alloc, up_parsed.value.hash, null);
         defer dl_resp.deinit(alloc);
         try std.testing.expectEqual(std.http.Status.ok, dl_resp.status);
 
-        const recovered = try read_all_file(io, alloc, out_full);
+        const dl_parsed = try std.json.parseFromSlice(control.DownloadResponse, alloc, dl_resp.body, .{
+            .ignore_unknown_fields = true,
+        });
+        defer dl_parsed.deinit();
+        try std.testing.expectEqualStrings(sample.path, dl_parsed.value.file_path);
+
+        const recovered = try read_all_file(io, alloc, sample.path);
         defer alloc.free(recovered);
         try std.testing.expectEqualSlices(u8, sample.bytes, recovered);
     }
@@ -564,7 +502,7 @@ test "e2e: upload, SQLite+disk verification, reconstruction, chaos SIGKILL, and 
         defer dl_resp.deinit(alloc);
         try std.testing.expectEqual(std.http.Status.service_unavailable, dl_resp.status);
 
-        const err_parsed = try std.json.parseFromSlice(AdminErrorResp, alloc, dl_resp.body, .{
+        const err_parsed = try std.json.parseFromSlice(control.ErrorResponse, alloc, dl_resp.body, .{
             .ignore_unknown_fields = true,
         });
         defer err_parsed.deinit();
@@ -617,10 +555,10 @@ test "e2e: edge cases - 0-byte file, unaligned small file, 0-free-space exclusio
     defer tc.deinit(io, alloc);
 
     const specs = [_]NodeSpec{
-        .{ .hostname = "edge-0", .availability = .high, .capacity_bytes = 256 * 1024, .fault_tolerance = .{ .high = 1, .low = 0 } },
-        .{ .hostname = "edge-1", .availability = .high, .capacity_bytes = 256 * 1024, .fault_tolerance = .{ .high = 1, .low = 0 } },
-        .{ .hostname = "edge-2", .availability = .high, .capacity_bytes = 256 * 1024, .fault_tolerance = .{ .high = 1, .low = 0 } },
-        .{ .hostname = "edge-zero", .availability = .high, .capacity_bytes = 0, .fault_tolerance = .{ .high = 1, .low = 0 } },
+        .{ .hostname = "edge-0", .config = .{ .availability = .high, .capacity_bytes = 256 * 1024, .fault_tolerance = .{ .high = 1, .low = 0 } } },
+        .{ .hostname = "edge-1", .config = .{ .availability = .high, .capacity_bytes = 256 * 1024, .fault_tolerance = .{ .high = 1, .low = 0 } } },
+        .{ .hostname = "edge-2", .config = .{ .availability = .high, .capacity_bytes = 256 * 1024, .fault_tolerance = .{ .high = 1, .low = 0 } } },
+        .{ .hostname = "edge-zero", .config = .{ .availability = .high, .capacity_bytes = 0, .fault_tolerance = .{ .high = 1, .low = 0 } } },
     };
 
     var nodes: [specs.len]NodeProc = undefined;
@@ -647,7 +585,7 @@ test "e2e: edge cases - 0-byte file, unaligned small file, 0-free-space exclusio
         defer up_resp.deinit(alloc);
         try std.testing.expectEqual(std.http.Status.ok, up_resp.status);
 
-        const up = try std.json.parseFromSlice(AdminUploadResp, alloc, up_resp.body, .{ .ignore_unknown_fields = true });
+        const up = try std.json.parseFromSlice(control.UploadResponse, alloc, up_resp.body, .{ .ignore_unknown_fields = true });
         defer up.deinit();
         try std.testing.expectEqual(@as(u64, 0), up.value.original_size);
 
@@ -672,7 +610,7 @@ test "e2e: edge cases - 0-byte file, unaligned small file, 0-free-space exclusio
         defer up_resp.deinit(alloc);
         try std.testing.expectEqual(std.http.Status.ok, up_resp.status);
 
-        const up = try std.json.parseFromSlice(AdminUploadResp, alloc, up_resp.body, .{ .ignore_unknown_fields = true });
+        const up = try std.json.parseFromSlice(control.UploadResponse, alloc, up_resp.body, .{ .ignore_unknown_fields = true });
         defer up.deinit();
 
         const out_path = try std.fs.path.join(alloc, &.{ root_dir, "small17_out.bin" });
@@ -703,7 +641,7 @@ test "e2e: edge cases - 0-byte file, unaligned small file, 0-free-space exclusio
         defer up_resp.deinit(alloc);
         try std.testing.expectEqual(std.http.Status.insufficient_storage, up_resp.status);
 
-        const err_parsed = try std.json.parseFromSlice(AdminErrorResp, alloc, up_resp.body, .{
+        const err_parsed = try std.json.parseFromSlice(control.ErrorResponse, alloc, up_resp.body, .{
             .ignore_unknown_fields = true,
         });
         defer err_parsed.deinit();
@@ -711,7 +649,7 @@ test "e2e: edge cases - 0-byte file, unaligned small file, 0-free-space exclusio
     }
 }
 
-test "e2e: peer /upload_shard 500 and 507 failure handling falls back to local remote_queue" {
+test "e2e: peer /shards/upload 500 and 507 failure handling falls back to local remote_queue" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
@@ -729,10 +667,10 @@ test "e2e: peer /upload_shard 500 and 507 failure handling falls back to local r
     defer tc.deinit(io, alloc);
 
     const specs = [_]NodeSpec{
-        .{ .hostname = "fail-0", .availability = .high, .capacity_bytes = 1024 * 1024, .fault_tolerance = .{ .high = 1, .low = 0 } },
-        .{ .hostname = "fail-ok", .availability = .high, .capacity_bytes = 1024 * 1024, .fault_tolerance = .{ .high = 1, .low = 0 } },
-        .{ .hostname = "fail-500", .availability = .high, .capacity_bytes = 1024 * 1024, .fault_tolerance = .{ .high = 1, .low = 0 }, .fail_upload_status = 500 },
-        .{ .hostname = "fail-507", .availability = .high, .capacity_bytes = 1024 * 1024, .fault_tolerance = .{ .high = 1, .low = 0 }, .fail_upload_status = 507 },
+        .{ .hostname = "fail-0", .config = .{ .availability = .high, .capacity_bytes = 1024 * 1024, .fault_tolerance = .{ .high = 1, .low = 0 } } },
+        .{ .hostname = "fail-ok", .config = .{ .availability = .high, .capacity_bytes = 1024 * 1024, .fault_tolerance = .{ .high = 1, .low = 0 } } },
+        .{ .hostname = "fail-500", .config = .{ .availability = .high, .capacity_bytes = 1024 * 1024, .fault_tolerance = .{ .high = 1, .low = 0 } }, .fail_upload_status = 500 },
+        .{ .hostname = "fail-507", .config = .{ .availability = .high, .capacity_bytes = 1024 * 1024, .fault_tolerance = .{ .high = 1, .low = 0 } }, .fail_upload_status = 507 },
     };
 
     var nodes: [specs.len]NodeProc = undefined;
@@ -757,7 +695,7 @@ test "e2e: peer /upload_shard 500 and 507 failure handling falls back to local r
     defer up_resp.deinit(alloc);
     try std.testing.expectEqual(std.http.Status.ok, up_resp.status);
 
-    const up = try std.json.parseFromSlice(AdminUploadResp, alloc, up_resp.body, .{ .ignore_unknown_fields = true });
+    const up = try std.json.parseFromSlice(control.UploadResponse, alloc, up_resp.body, .{ .ignore_unknown_fields = true });
     defer up.deinit();
 
     var file_hash: [shard.HASH_LENGTH]u8 = undefined;
@@ -775,12 +713,13 @@ test "e2e: peer /upload_shard 500 and 507 failure handling falls back to local r
 
         const node0_data_dir = try std.fs.path.join(alloc, &.{ nodes[0].app_dir, "data" });
         defer alloc.free(node0_data_dir);
-        var s0 = try store.ShardStore.init(io, alloc, node0_data_dir);
-        defer s0.deinit(alloc);
+        const s0 = try store.ShardStore.init(io, node0_data_dir);
+        var store_conn = try s0.get_conn();
+        defer store_conn.deinit();
 
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
-        const rec = (try s0.get_file_shards(arena.allocator(), file_hash, true)).?;
+        const rec = (try store_conn.get_file_shards(arena.allocator(), file_hash, true)).?;
 
         var queued_count: usize = 0;
         var remote_ok_count: usize = 0;

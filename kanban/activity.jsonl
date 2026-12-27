@@ -6,3 +6,5 @@
 {"timestamp":"2026-12-25T23:39:14.479669358-06:00","action":"edit","task_id":1,"detail":"Reuse OS Tailscale connection with libtailscale fallback"}
 {"timestamp":"2026-12-25T23:42:37.129125404-06:00","action":"create","task_id":5,"detail":"Simulated integration tests with local tailnet and tc netem"}
 {"timestamp":"2026-12-25T23:55:32.341931694-06:00","action":"delete","task_id":1,"detail":"Reuse OS Tailscale connection with libtailscale fallback"}
+{"timestamp":"2026-12-27T10:25:59.973075198-06:00","action":"create","task_id":6,"detail":"Implement Client.delete_file to remove files and shards from network"}
+{"timestamp":"2026-12-27T11:28:44.264903201-06:00","action":"create","task_id":7,"detail":"Configure tsnet for double-registered devices and filter non-tailstore peers"}

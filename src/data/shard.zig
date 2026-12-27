@@ -9,7 +9,6 @@ pub const ShardError = error{
     InsufficientShards,
     InvalidShardSize,
     InvalidShardIndex,
-    InvalidShardPayload,
     UnexpectedEof,
     HashMismatch,
     LeopardContextFailed,
@@ -18,38 +17,8 @@ pub const ShardError = error{
     LeopardDecodeFailed,
 };
 
-// Wrap in a function to force runtime call on an extern library
-fn SCRATCH_BUFFER_ALIGNMENT() std.mem.Alignment {
-    return std.mem.Alignment.fromByteUnits(leo2.leo2_scratch_alignment());
-}
-
-const ScratchBuffer = struct {
-    bytes: []u8,
-
-    fn alloc(allocator: std.mem.Allocator, size: usize) error{OutOfMemory}!ScratchBuffer {
-        if (size == 0) {
-            return .{ .bytes = &.{} };
-        }
-
-        const raw = allocator.rawAlloc(
-            size,
-            SCRATCH_BUFFER_ALIGNMENT(),
-            @returnAddress()
-        ) orelse return error.OutOfMemory;
-
-        return .{ .bytes = raw[0..size] };
-    }
-
-    fn ptr(self: ScratchBuffer) ?*anyopaque {
-        if (self.bytes.len == 0) return null;
-        return self.bytes.ptr;
-    }
-
-    fn free(self: ScratchBuffer, allocator: std.mem.Allocator) void {
-        if (self.bytes.len == 0) return;
-        allocator.rawFree(self.bytes, SCRATCH_BUFFER_ALIGNMENT(), @returnAddress());
-    }
-};
+// Leopard2's public scratch contract is 64-byte alignment (verified by unit test).
+const SCRATCH_ALIGNMENT: std.mem.Alignment = .@"64";
 
 pub const FileMetadata = struct {
     file_uri: []const u8,
@@ -60,41 +29,13 @@ pub const FileMetadata = struct {
     shard_counts: ShardCounts,
 };
 
-pub const ShardInfo = struct {
-    file_hash: [HASH_LENGTH]u8,
-    idx: u32,
-    uri: []const u8 = "",
-    data: []const u8 = &.{},
-    remote_queue: bool = false,
-
-    pub const HEADER_SIZE = HASH_LENGTH + @sizeOf(u32);
-
-    /// Serializes `{ file_hash, idx, data }` into `[32-byte file_hash][4-byte LE idx][raw data bytes]`.
-    pub fn to_bytes(self: ShardInfo, alloc: std.mem.Allocator) ![]u8 {
-        const buf = try alloc.alloc(u8, HEADER_SIZE + self.data.len);
-        @memcpy(buf[0..HASH_LENGTH], &self.file_hash);
-        std.mem.writeInt(u32, buf[HASH_LENGTH..HEADER_SIZE], self.idx, .little);
-        @memcpy(buf[HEADER_SIZE..], self.data);
-        return buf;
-    }
-
-    /// Deserializes a wire payload created by `to_bytes`. Returned `data` borrows from `bytes`.
-    pub fn from_bytes(bytes: []const u8) ShardError!ShardInfo {
-        if (bytes.len < HEADER_SIZE) return ShardError.InvalidShardPayload;
-        var file_hash: [HASH_LENGTH]u8 = undefined;
-        @memcpy(&file_hash, bytes[0..HASH_LENGTH]);
-        const idx = std.mem.readInt(u32, bytes[HASH_LENGTH..HEADER_SIZE], .little);
-        return .{
-            .file_hash = file_hash,
-            .idx = idx,
-            .data = bytes[HEADER_SIZE..],
-        };
-    }
-};
-
 pub const ShardCounts = struct {
-    data: u32,
-    parity: u32,
+    data: u32 = 0,
+    parity: u32 = 0,
+
+    pub fn total(self: ShardCounts) u32 {
+        return self.data + self.parity;
+    }
 };
 
 pub const ShardsLayout = struct {
@@ -287,8 +228,8 @@ pub fn reconstruct(
         const scratch_rc = leo2.leo2_decode_plan_scratch_size(plan, shard_size, &scratch_bytes);
         if (scratch_rc != leo2.LEO2_SUCCESS) return map_decode_result(scratch_rc);
 
-        const scratch = try ScratchBuffer.alloc(alloc, scratch_bytes);
-        defer scratch.free(alloc);
+        const scratch = try alloc.alignedAlloc(u8, SCRATCH_ALIGNMENT, scratch_bytes);
+        defer alloc.free(scratch);
 
         const exec_rc = leo2.leo2_decode_plan_execute(
             plan,
@@ -296,8 +237,8 @@ pub fn reconstruct(
             data_ptrs.ptr,
             parity_ptrs.ptr,
             restored_ptrs.ptr,
-            scratch.ptr(),
-            scratch.bytes.len,
+            if (scratch.len == 0) null else scratch.ptr,
+            scratch.len,
         );
         if (exec_rc != leo2.LEO2_SUCCESS) return map_decode_result(exec_rc);
 
@@ -437,16 +378,16 @@ fn encode_parity(
         return ShardError.LeopardEncodeFailed;
     }
 
-    const scratch = try ScratchBuffer.alloc(alloc, scratch_bytes);
-    defer scratch.free(alloc);
+    const scratch = try alloc.alignedAlloc(u8, SCRATCH_ALIGNMENT, scratch_bytes);
+    defer alloc.free(scratch);
 
     const enc_rc = leo2.leo2_encode(
         codec,
         shard_size,
         original_ptrs.ptr,
         parity_shard_pointers.ptr,
-        scratch.ptr(),
-        scratch.bytes.len,
+        if (scratch.len == 0) null else scratch.ptr,
+        scratch.len,
     );
     if (enc_rc != leo2.LEO2_SUCCESS) {
         return ShardError.LeopardEncodeFailed;
@@ -1091,38 +1032,6 @@ test "allocation failure resilience in ShardedFile.init and reconstruct" {
     );
 }
 
-test "ShardInfo.to_bytes and from_bytes round-trip binary and empty payloads" {
-    const alloc = std.testing.allocator;
-
-    var hash: [HASH_LENGTH]u8 = undefined;
-    for (&hash, 0..) |*b, i| b.* = @truncate(i *% 7 +% 3);
-
-    const payload = [_]u8{ 0x00, 0xff, 0xde, 0xad, 0xbe, 0xef, 0x42 };
-    const original = ShardInfo{
-        .file_hash = hash,
-        .idx = 13,
-        .data = &payload,
-    };
-
-    const encoded = try original.to_bytes(alloc);
-    defer alloc.free(encoded);
-    try std.testing.expectEqual(ShardInfo.HEADER_SIZE + payload.len, encoded.len);
-
-    const decoded = try ShardInfo.from_bytes(encoded);
-    try std.testing.expectEqualSlices(u8, &hash, &decoded.file_hash);
-    try std.testing.expectEqual(@as(u32, 13), decoded.idx);
-    try std.testing.expectEqualSlices(u8, &payload, decoded.data);
-    try std.testing.expectEqualStrings("", decoded.uri);
-    try std.testing.expectEqual(false, decoded.remote_queue);
-
-    // Empty shard data round-trips cleanly.
-    const empty = ShardInfo{ .file_hash = hash, .idx = 0, .data = &.{} };
-    const encoded_empty = try empty.to_bytes(alloc);
-    defer alloc.free(encoded_empty);
-    const decoded_empty = try ShardInfo.from_bytes(encoded_empty);
-    try std.testing.expectEqual(@as(u32, 0), decoded_empty.idx);
-    try std.testing.expectEqual(@as(usize, 0), decoded_empty.data.len);
-
-    // Truncated bytes fail with InvalidShardPayload.
-    try std.testing.expectError(ShardError.InvalidShardPayload, ShardInfo.from_bytes(encoded[0 .. ShardInfo.HEADER_SIZE - 1]));
+test "leopard2 scratch alignment matches SCRATCH_ALIGNMENT" {
+    try std.testing.expectEqual(SCRATCH_ALIGNMENT.toByteUnits(), leo2.leo2_scratch_alignment());
 }

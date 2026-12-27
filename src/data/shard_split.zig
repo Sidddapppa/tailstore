@@ -24,8 +24,7 @@ pub const NodeInfo = struct {
 
 pub const NodeAllocation = struct {
     target: NodeTarget,
-    data_shards: u32,
-    parity_shards: u32,
+    shard_counts: ShardCounts = .{},
 };
 
 pub const DistributionPlan = struct {
@@ -138,12 +137,12 @@ pub fn distribute_shards(
     // ranked purely by free_bytes DESC (merging the two sorted active slices in O(n)).
     const allocations = try alloc.alloc(NodeAllocation, p);
     for (nodes, allocations) |n, *a| {
-        a.* = .{ .target = n.target, .data_shards = 0, .parity_shards = 0 };
+        a.* = .{ .target = n.target };
     }
 
     const active_ha = ha[0..solved.ha_len];
     const active_la = la[0..solved.la_len];
-    var rem_data: usize = solved.k;
+    var rem_data: usize = solved.shard_counts.data;
     var hi: usize = 0;
     var li: usize = 0;
     while (hi < active_ha.len or li < active_la.len) {
@@ -161,15 +160,17 @@ pub fn distribute_shards(
 
         if (rem_data > 0) {
             rem_data -= 1;
-            allocations[t.index].data_shards = 1;
-            allocations[t.index].parity_shards = t.weight - 1;
+            allocations[t.index].shard_counts = .{
+                .data = 1,
+                .parity = t.weight - 1,
+            };
         } else {
-            allocations[t.index].parity_shards = t.weight;
+            allocations[t.index].shard_counts.parity = t.weight;
         }
     }
 
     return .{
-        .shard_counts = .{ .data = solved.k, .parity = @intCast(solved.m) },
+        .shard_counts = solved.shard_counts,
         .shard_size = solved.shard_size,
         .allocations = allocations,
     };
@@ -190,8 +191,7 @@ const TierNode = struct {
 const SolveResult = struct {
     ha_len: usize,
     la_len: usize,
-    k: u32,
-    m: u64,
+    shard_counts: ShardCounts,
     shard_size: u64,
 };
 
@@ -352,13 +352,18 @@ fn solve(
         };
 
         const k: u32 = @intCast(@min(@as(u64, max_k), surviving));
-        const m: u64 = total_shards - k;
+        const m: u32 = @intCast(total_shards - k);
         const shard_size = computeShardSize(file_size, k, m);
 
         // Because every weight satisfies `weight * unit <= free_bytes`, all active nodes fit
         // iff `unit >= shard_size` (equivalently `min_free >= base_w * shard_size`).
         if (unit >= shard_size) {
-            return .{ .ha_len = ha_len, .la_len = la_len, .k = k, .m = m, .shard_size = shard_size };
+            return .{
+                .ha_len = ha_len,
+                .la_len = la_len,
+                .shard_counts = .{ .data = k, .parity = m },
+                .shard_size = shard_size,
+            };
         }
 
         // Drop all nodes that cannot fit `base_w * shard_size`.
@@ -418,12 +423,12 @@ fn verifyPlan(
                 .remote => |aip| try std.testing.expectEqualStrings(ip, aip),
             },
         }
-        try std.testing.expect(a.data_shards <= 1);
-        const total_node_shards: u64 = @as(u64, a.data_shards) + @as(u64, a.parity_shards);
+        try std.testing.expect(a.shard_counts.data <= 1);
+        const total_node_shards: u64 = a.shard_counts.total();
         try std.testing.expect(@as(u128, total_node_shards) * plan.shard_size <= n.free_bytes);
 
-        sum_data += a.data_shards;
-        sum_parity += a.parity_shards;
+        sum_data += a.shard_counts.data;
+        sum_parity += a.shard_counts.parity;
 
         switch (n.availability) {
             .high => try ha_loads.append(alloc, @intCast(total_node_shards)),
@@ -453,9 +458,9 @@ fn verifyPlan(
     // Data-shard priority: across ALL active nodes regardless of tier, every node with a data shard
     // must have higher free_bytes (or earlier index on tie) than every active node without one.
     for (all_active.items) |a| {
-        if (plan.allocations[a.index].data_shards != 1) continue;
+        if (plan.allocations[a.index].shard_counts.data != 1) continue;
         for (all_active.items) |b| {
-            if (plan.allocations[b.index].data_shards != 0) continue;
+            if (plan.allocations[b.index].shard_counts.data != 0) continue;
             try std.testing.expect(capBetter(a, b));
         }
     }
@@ -538,10 +543,10 @@ test "per-node proportional weight scaling and breadth-first parity minimization
         try std.testing.expectEqual(@as(u32, 4), plan.shard_counts.data);
         try std.testing.expectEqual(@as(u32, 2), plan.shard_counts.parity);
         try std.testing.expectEqual(@as(u64, 9_000), plan.shard_size); // fits 10k node (12k would not!)
-        try std.testing.expectEqual(@as(u32, 2), plan.allocations[0].data_shards + plan.allocations[0].parity_shards);
-        try std.testing.expectEqual(@as(u32, 2), plan.allocations[1].data_shards + plan.allocations[1].parity_shards);
-        try std.testing.expectEqual(@as(u32, 1), plan.allocations[2].data_shards + plan.allocations[2].parity_shards);
-        try std.testing.expectEqual(@as(u32, 1), plan.allocations[3].data_shards + plan.allocations[3].parity_shards);
+        try std.testing.expectEqual(@as(u32, 2), plan.allocations[0].shard_counts.total());
+        try std.testing.expectEqual(@as(u32, 2), plan.allocations[1].shard_counts.total());
+        try std.testing.expectEqual(@as(u32, 1), plan.allocations[2].shard_counts.total());
+        try std.testing.expectEqual(@as(u32, 1), plan.allocations[3].shard_counts.total());
     }
 
     // 2. Breadth-first water-filling spreads weights across eligible survivors to minimize parity:
@@ -561,9 +566,9 @@ test "per-node proportional weight scaling and breadth-first parity minimization
         try std.testing.expectEqual(@as(u32, 5), plan.shard_counts.data);
         try std.testing.expectEqual(@as(u32, 4), plan.shard_counts.parity);
         for (0..4) |i| {
-            try std.testing.expectEqual(@as(u32, 2), plan.allocations[i].data_shards + plan.allocations[i].parity_shards);
+            try std.testing.expectEqual(@as(u32, 2), plan.allocations[i].shard_counts.total());
         }
-        try std.testing.expectEqual(@as(u32, 1), plan.allocations[4].data_shards + plan.allocations[4].parity_shards);
+        try std.testing.expectEqual(@as(u32, 1), plan.allocations[4].shard_counts.total());
     }
 }
 
@@ -584,10 +589,10 @@ test "no availability bias: larger LA nodes scale weights and get data shards ah
         defer plan.deinit(alloc);
         try verifyPlan(alloc, &nodes, f, 32_000, plan);
         try std.testing.expectEqual(@as(u32, 4), plan.shard_counts.data);
-        try std.testing.expectEqual(@as(u32, 1), plan.allocations[0].data_shards + plan.allocations[0].parity_shards);
-        try std.testing.expectEqual(@as(u32, 1), plan.allocations[1].data_shards + plan.allocations[1].parity_shards);
-        try std.testing.expectEqual(@as(u32, 3), plan.allocations[2].data_shards + plan.allocations[2].parity_shards);
-        try std.testing.expectEqual(@as(u32, 3), plan.allocations[3].data_shards + plan.allocations[3].parity_shards);
+        try std.testing.expectEqual(@as(u32, 1), plan.allocations[0].shard_counts.total());
+        try std.testing.expectEqual(@as(u32, 1), plan.allocations[1].shard_counts.total());
+        try std.testing.expectEqual(@as(u32, 3), plan.allocations[2].shard_counts.total());
+        try std.testing.expectEqual(@as(u32, 3), plan.allocations[3].shard_counts.total());
     }
 
     // 2. Data shards go to the k largest free_bytes nodes regardless of availability tier.
@@ -604,10 +609,10 @@ test "no availability bias: larger LA nodes scale weights and get data shards ah
         try verifyPlan(alloc, &nodes_tight, f, 20_000, plan);
         try std.testing.expectEqual(@as(u32, 3), plan.shard_counts.data);
         // The 3 LA nodes have more free_bytes than ha_small, so they get the 3 data shards.
-        try std.testing.expectEqual(@as(u32, 0), plan.allocations[0].data_shards);
-        try std.testing.expectEqual(@as(u32, 1), plan.allocations[1].data_shards);
-        try std.testing.expectEqual(@as(u32, 1), plan.allocations[2].data_shards);
-        try std.testing.expectEqual(@as(u32, 1), plan.allocations[3].data_shards);
+        try std.testing.expectEqual(@as(u32, 0), plan.allocations[0].shard_counts.data);
+        try std.testing.expectEqual(@as(u32, 1), plan.allocations[1].shard_counts.data);
+        try std.testing.expectEqual(@as(u32, 1), plan.allocations[2].shard_counts.data);
+        try std.testing.expectEqual(@as(u32, 1), plan.allocations[3].shard_counts.data);
     }
 }
 
@@ -628,8 +633,8 @@ test "surv_ha == 0 does not generate excess parity" {
     defer plan.deinit(alloc);
     try verifyPlan(alloc, &nodes, f, 15_000, plan);
     try std.testing.expectEqual(@as(u32, 3), plan.shard_counts.data);
-    try std.testing.expectEqual(@as(u32, 1), plan.allocations[0].data_shards + plan.allocations[0].parity_shards);
-    try std.testing.expectEqual(@as(u32, 1), plan.allocations[1].data_shards + plan.allocations[1].parity_shards);
+    try std.testing.expectEqual(@as(u32, 1), plan.allocations[0].shard_counts.total());
+    try std.testing.expectEqual(@as(u32, 1), plan.allocations[1].shard_counts.total());
     try std.testing.expectEqual(@as(u32, 3), plan.shard_counts.parity);
 }
 
@@ -694,11 +699,11 @@ test "dead nodes filtered upfront and node_cap trims by largest free_bytes acros
     try verifyPlan(alloc, &nodes, f, 64 * 1024, plan);
     try std.testing.expectEqual(@as(u32, 4), plan.shard_counts.data);
     for (5..9) |i| {
-        try std.testing.expectEqual(@as(u32, 0), plan.allocations[i].data_shards + plan.allocations[i].parity_shards);
+        try std.testing.expectEqual(@as(u32, 0), plan.allocations[i].shard_counts.total());
     }
     // All 5 la_big nodes must be active (only 1 ha_ok needed for f.high = 1).
     for (9..14) |i| {
-        try std.testing.expect(plan.allocations[i].data_shards + plan.allocations[i].parity_shards >= 1);
+        try std.testing.expect(plan.allocations[i].shard_counts.total() >= 1);
     }
 }
 

@@ -76,9 +76,9 @@ pub fn build(b: *std.Build) void {
     const leopard2_mod = leopard2_translate_c.createModule();
 
     const exe = b.addExecutable(.{
-        .name = "decentralized_nas",
+        .name = "tailstore",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
+            .root_source_file = b.path("src/cli.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{
@@ -110,135 +110,7 @@ pub fn build(b: *std.Build) void {
 
     run_cmd.addPassthruArgs();
 
-    const shard_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/data/shard.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "leopard2", .module = leopard2_mod },
-                .{ .name = "sqlite", .module = sqlite_dep.module("sqlite") },
-            },
-        }),
-    });
-    shard_tests.root_module.linkLibrary(leopard_lib);
-    shard_tests.root_module.link_libc = true;
-
-    const run_shard_tests = b.addRunArtifact(shard_tests);
-    run_shard_tests.has_side_effects = true;
-
-    const store_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/data/store.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "leopard2", .module = leopard2_mod },
-                .{ .name = "sqlite", .module = sqlite_dep.module("sqlite") },
-            },
-        }),
-    });
-    store_tests.root_module.linkLibrary(leopard_lib);
-    store_tests.root_module.link_libc = true;
-
-    const run_store_tests = b.addRunArtifact(store_tests);
-    run_store_tests.has_side_effects = true;
-
-    const root_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/root.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "tailscale", .module = tailscale_mod },
-                .{ .name = "leopard2", .module = leopard2_mod },
-                .{ .name = "mvzr", .module = mvzr_dep.module("mvzr") },
-                .{ .name = "sqlite", .module = sqlite_dep.module("sqlite") },
-            },
-        }),
-    });
-    root_tests.root_module.linkLibrary(leopard_lib);
-    root_tests.root_module.addLibraryPath(libtailscale_so.dirname());
-    root_tests.root_module.addRPath(libtailscale_so.dirname());
-    root_tests.root_module.linkSystemLibrary("tailscale", .{});
-    root_tests.root_module.link_libc = true;
-    root_tests.step.dependOn(&go_build.step);
-
-    const run_root_tests = b.addRunArtifact(root_tests);
-    run_root_tests.has_side_effects = true;
-
-    const shard_split_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/data/shard_split.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "leopard2", .module = leopard2_mod },
-            },
-        }),
-    });
-    shard_split_tests.root_module.linkLibrary(leopard_lib);
-    shard_split_tests.root_module.link_libc = true;
-
-    const run_shard_split_tests = b.addRunArtifact(shard_split_tests);
-    run_shard_split_tests.has_side_effects = true;
-
-    const shard_split_test_step = b.step("test-shard-split", "Run shard_split unit tests");
-    shard_split_test_step.dependOn(&run_shard_split_tests.step);
-
-    const tailscale_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/net/tailscale.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "tailscale", .module = tailscale_mod },
-                .{ .name = "mvzr", .module = mvzr_dep.module("mvzr") },
-            },
-        }),
-    });
-    tailscale_tests.root_module.addLibraryPath(libtailscale_so.dirname());
-    tailscale_tests.root_module.addRPath(libtailscale_so.dirname());
-    tailscale_tests.root_module.linkSystemLibrary("tailscale", .{});
-    tailscale_tests.root_module.link_libc = true;
-    tailscale_tests.step.dependOn(&go_build.step);
-
-    const run_tailscale_tests = b.addRunArtifact(tailscale_tests);
-    run_tailscale_tests.has_side_effects = true;
-
-    const tailscale_test_step = b.step("test-tailscale", "Run tailscale unit tests");
-    tailscale_test_step.dependOn(&run_tailscale_tests.step);
-
-    const client_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/root.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "tailscale", .module = tailscale_mod },
-                .{ .name = "leopard2", .module = leopard2_mod },
-                .{ .name = "mvzr", .module = mvzr_dep.module("mvzr") },
-                .{ .name = "sqlite", .module = sqlite_dep.module("sqlite") },
-            },
-        }),
-        .filters = &.{"client:"},
-    });
-    client_tests.root_module.linkLibrary(leopard_lib);
-    client_tests.root_module.addLibraryPath(libtailscale_so.dirname());
-    client_tests.root_module.addRPath(libtailscale_so.dirname());
-    client_tests.root_module.linkSystemLibrary("tailscale", .{});
-    client_tests.root_module.link_libc = true;
-    client_tests.step.dependOn(&go_build.step);
-
-    const run_client_tests = b.addRunArtifact(client_tests);
-    run_client_tests.has_side_effects = true;
-
-    const client_test_step = b.step("test-client", "Run client unit tests");
-    client_test_step.dependOn(&run_client_tests.step);
-
-    const e2e_options = b.addOptions();
-    e2e_options.addOption([]const u8, "testcontrol_bin", "zig-out/bin/testcontrol");
-    e2e_options.addOption([]const u8, "node_bin", "zig-out/bin/decentralized_nas");
+    const test_filter = b.option([]const u8, "test-filter", "Filter unit tests by name");
 
     const tailstore_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
@@ -249,6 +121,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "leopard2", .module = leopard2_mod },
             .{ .name = "mvzr", .module = mvzr_dep.module("mvzr") },
             .{ .name = "sqlite", .module = sqlite_dep.module("sqlite") },
+            .{ .name = "zdt", .module = zdt_dep.module("zdt") },
         },
     });
     tailstore_mod.linkLibrary(leopard_lib);
@@ -256,6 +129,19 @@ pub fn build(b: *std.Build) void {
     tailstore_mod.addRPath(libtailscale_so.dirname());
     tailstore_mod.linkSystemLibrary("tailscale", .{});
     tailstore_mod.link_libc = true;
+
+    const unit_tests = b.addTest(.{
+        .root_module = tailstore_mod,
+        .filters = if (test_filter) |f| &.{f} else &.{},
+    });
+    unit_tests.step.dependOn(&go_build.step);
+
+    const run_unit_tests = b.addRunArtifact(unit_tests);
+    run_unit_tests.has_side_effects = true;
+
+    const e2e_options = b.addOptions();
+    e2e_options.addOption([]const u8, "testcontrol_bin", "zig-out/bin/testcontrol");
+    e2e_options.addOption([]const u8, "node_bin", "zig-out/bin/tailstore");
 
     const e2e_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -280,9 +166,5 @@ pub fn build(b: *std.Build) void {
     e2e_test_step.dependOn(&run_e2e_tests.step);
 
     const test_step = b.step("test", "Run unit tests");
-    test_step.dependOn(&run_shard_tests.step);
-    test_step.dependOn(&run_store_tests.step);
-    test_step.dependOn(&run_shard_split_tests.step);
-    test_step.dependOn(&run_root_tests.step);
-    test_step.dependOn(&run_tailscale_tests.step);
+    test_step.dependOn(&run_unit_tests.step);
 }
