@@ -158,7 +158,7 @@ impl ShardStore {
                 idx INTEGER NOT NULL,
                 uri TEXT NOT NULL,
                 owned INTEGER NOT NULL CHECK (owned IN (0, 1)),
-                remote_queue_uri TEXT CHECK,
+                remote_id TEXT,
                 shard_size INTEGER NOT NULL,
                 created_at INTEGER NOT NULL DEFAULT (unixepoch()),
                 PRIMARY KEY (file_hash, idx)
@@ -167,7 +167,7 @@ impl ShardStore {
             CREATE TABLE IF NOT EXISTS remote_shards (
                 file_hash BLOB NOT NULL,
                 idx INTEGER NOT NULL,
-                uri TEXT NOT NULL,
+                remote_id TEXT NOT NULL,
                 created_at INTEGER NOT NULL DEFAULT (unixepoch()),
                 PRIMARY KEY (file_hash, idx)
             );

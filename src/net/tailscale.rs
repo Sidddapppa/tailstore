@@ -646,6 +646,7 @@ impl Node {
         let peers = self.get_status()?.peer.unwrap_or_default();
         Ok(peers
             .into_values()
+            // TODO Swap to using ID string and not NodeKey
             .filter_map(|p| Some((p.node_key, p.tailscale_ips?.into_iter().next()?)))
             .collect())
     }
